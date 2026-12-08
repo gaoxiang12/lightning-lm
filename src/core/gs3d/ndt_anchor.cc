@@ -1,0 +1,1179 @@
+//
+// Offline 0.5m NDT Anchor Builder, Hard-Occlusion Depth Renderer & Hierarchical Sub-Gaussian Initializer
+//
+
+#include "core/gs3d/ndt_anchor.h"
+
+#include <glog/logging.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <iomanip>
+#include <limits>
+#include <numeric>
+#include <sstream>
+
+#include <Eigen/Eigenvalues>
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
+
+namespace lightning::gs3d {
+
+namespace {
+
+inline Eigen::Vector3d SampleBilinearRGB(const cv::Mat& img_bgr, double u, double v) {
+    const int W = img_bgr.cols;
+    const int H = img_bgr.rows;
+    int u0 = std::clamp(static_cast<int>(std::floor(u)), 0, W - 1);
+    int v0 = std::clamp(static_cast<int>(std::floor(v)), 0, H - 1);
+    int u1 = std::min(u0 + 1, W - 1);
+    int v1 = std::min(v0 + 1, H - 1);
+    double du = std::clamp(u - u0, 0.0, 1.0);
+    double dv = std::clamp(v - v0, 0.0, 1.0);
+
+    const cv::Vec3b c00 = img_bgr.at<cv::Vec3b>(v0, u0);
+    const cv::Vec3b c10 = img_bgr.at<cv::Vec3b>(v0, u1);
+    const cv::Vec3b c01 = img_bgr.at<cv::Vec3b>(v1, u0);
+    const cv::Vec3b c11 = img_bgr.at<cv::Vec3b>(v1, u1);
+
+    auto ch = [&](int k) {
+        return ((1.0 - du) * (1.0 - dv) * c00[k] + du * (1.0 - dv) * c10[k] +
+                (1.0 - du) * dv * c01[k] + du * dv * c11[k]) /
+               255.0;
+    };
+    // BGR -> RGB [0, 1]
+    return Eigen::Vector3d(ch(2), ch(1), ch(0));
+}
+
+void DrawPanelTitle(cv::Mat& img, const std::string& title, const std::string& subtitle = "") {
+    int bar_h = subtitle.empty() ? 28 : 48;
+    cv::Mat roi = img(cv::Rect(0, 0, img.cols, std::min(bar_h, img.rows)));
+    cv::Mat overlay(roi.size(), roi.type(), cv::Scalar(20, 20, 20));
+    cv::addWeighted(overlay, 0.72, roi, 0.28, 0.0, roi);
+    cv::putText(img, title, cv::Point(10, 20), cv::FONT_HERSHEY_SIMPLEX, 0.58, cv::Scalar(255, 255, 255), 1,
+                cv::LINE_AA);
+    if (!subtitle.empty()) {
+        cv::putText(img, subtitle, cv::Point(10, 40), cv::FONT_HERSHEY_SIMPLEX, 0.46, cv::Scalar(190, 235, 255), 1,
+                    cv::LINE_AA);
+    }
+}
+
+std::string FormatPct(double ratio) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(1) << (ratio * 100.0) << "%";
+    return oss.str();
+}
+
+}  // namespace
+
+cv::Mat NDTAnchorMap::ColorizeDepth(const cv::Mat& depth_f32, float max_depth) {
+    if (depth_f32.empty()) {
+        return cv::Mat();
+    }
+    cv::Mat norm_u8(depth_f32.rows, depth_f32.cols, CV_8UC1, cv::Scalar(0));
+    cv::Mat valid_mask(depth_f32.rows, depth_f32.cols, CV_8UC1, cv::Scalar(0));
+    const float inv_max = 1.0f / std::max(1.0f, max_depth);
+
+    for (int y = 0; y < depth_f32.rows; ++y) {
+        const float* dptr = depth_f32.ptr<float>(y);
+        uint8_t* nptr = norm_u8.ptr<uint8_t>(y);
+        uint8_t* mptr = valid_mask.ptr<uint8_t>(y);
+        for (int x = 0; x < depth_f32.cols; ++x) {
+            float d = dptr[x];
+            if (d > 0.05f && std::isfinite(d)) {
+                // 近景对比度更丰富：sqrt 压缩远景
+                float t = std::clamp(std::sqrt(d * inv_max), 0.0f, 1.0f);
+                // 近=暖红/黄，远=深蓝（反转 TURBO 更符合深度直觉）
+                nptr[x] = static_cast<uint8_t>((1.0f - t) * 255.0f);
+                mptr[x] = 255;
+            }
+        }
+    }
+
+    cv::Mat colored;
+    cv::applyColorMap(norm_u8, colored, cv::COLORMAP_TURBO);
+    colored.setTo(cv::Scalar(18, 18, 18), valid_mask == 0);
+    return colored;
+}
+
+void NDTAnchorMap::BuildFromGlobalCloud(const CloudPtr& global_cloud) {
+    anchors_.clear();
+    planar_anchor_ids_.clear();
+    non_planar_anchor_ids_.clear();
+    stats_ = NDTStats{};
+    if (!global_cloud || global_cloud->empty()) {
+        LOG(WARNING) << "[NDTAnchor] Global cloud is empty.";
+        return;
+    }
+
+    const double inv_v = 1.0 / opt_.voxel_size;
+    std::unordered_map<Eigen::Vector3i, std::vector<Eigen::Vector3d>, GridKeyHash> grid;
+    grid.reserve(global_cloud->size() / 8 + 1024);
+
+    for (const auto& pt : global_cloud->points) {
+        if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z)) continue;
+        Eigen::Vector3d p(pt.x, pt.y, pt.z);
+        Eigen::Vector3i key(static_cast<int>(std::floor(p.x() * inv_v)),
+                            static_cast<int>(std::floor(p.y() * inv_v)),
+                            static_cast<int>(std::floor(p.z() * inv_v)));
+        grid[key].push_back(p);
+    }
+
+    anchors_.reserve(grid.size());
+    int next_id = 0;
+
+    for (auto& kv : grid) {
+        auto& pts = kv.second;
+        if (pts.empty()) continue;
+
+        NDTAnchor anchor;
+        anchor.id = next_id++;
+        anchor.grid_key = kv.first;
+        anchor.num_pts = static_cast<int>(pts.size());
+
+        Eigen::Vector3d mean = Eigen::Vector3d::Zero();
+        for (const auto& p : pts) mean += p;
+        mean /= static_cast<double>(pts.size());
+        anchor.mu = mean;
+
+        if (pts.size() >= 4) {
+            Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
+            for (const auto& p : pts) {
+                Eigen::Vector3d d = p - mean;
+                cov.noalias() += d * d.transpose();
+            }
+            cov /= static_cast<double>(pts.size() - 1);
+            anchor.cov = cov;
+
+            Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> solver(cov);
+            Eigen::Vector3d raw_evals = solver.eigenvalues();
+            Eigen::Matrix3d raw_evecs = solver.eigenvectors();
+
+            double l1 = std::max(raw_evals[2], 1e-8);
+            double l2 = std::max(raw_evals[1], 1e-8);
+            double l3 = std::max(raw_evals[0], 1e-8);
+            anchor.evals = Eigen::Vector3d(l1, l2, l3);
+
+            Eigen::Matrix3d R;
+            R.col(0) = raw_evecs.col(2);  // t1
+            R.col(1) = raw_evecs.col(1);  // t2
+            R.col(2) = raw_evecs.col(0);  // n
+            if (R.determinant() < 0.0) {
+                R.col(2) = -R.col(2);
+            }
+            anchor.R = R;
+            anchor.q = Eigen::Quaterniond(R);
+            anchor.q.normalize();
+
+            double s1 = std::sqrt(l1);
+            double s2 = std::sqrt(l2);
+            double s3 = std::sqrt(l3);
+            double planarity = (s2 - s3) / std::max(s1, 1e-6);
+            double linearity = (s1 - s2) / std::max(s1, 1e-6);
+
+            if (anchor.num_pts >= opt_.min_pts_planar && planarity >= opt_.planar_ratio_th &&
+                (s3 / std::max(s2, 1e-6)) < opt_.planar_thickness_ratio && s3 < opt_.planar_max_sigma3) {
+                anchor.type = NDTType::PLANAR;
+                anchor.normal_bound = std::clamp(2.0 * s3, opt_.min_normal_bound, opt_.max_normal_bound);
+                stats_.planar_voxels++;
+            } else if (anchor.num_pts >= opt_.min_pts_linear && linearity >= opt_.linear_ratio_th &&
+                       s2 < opt_.linear_max_sigma2) {
+                anchor.type = NDTType::LINEAR;
+                anchor.normal_bound = std::clamp(2.0 * s2, opt_.min_normal_bound, 0.12);
+                stats_.linear_voxels++;
+            } else {
+                anchor.type = NDTType::VOLUMETRIC;
+                anchor.normal_bound = 0.55 * opt_.voxel_size;
+                stats_.volumetric_voxels++;
+            }
+        } else {
+            anchor.type = NDTType::VOLUMETRIC;
+            anchor.cov = Eigen::Matrix3d::Identity() * 0.0025;
+            anchor.evals = Eigen::Vector3d(0.0025, 0.0025, 0.0025);
+            anchor.R = Eigen::Matrix3d::Identity();
+            anchor.q = Eigen::Quaterniond::Identity();
+            anchor.normal_bound = 0.55 * opt_.voxel_size;
+            stats_.volumetric_voxels++;
+        }
+
+        // 计算局部坐标系下的点云包络，并对 Planar 体素构建切平面 2D 凸包（消除 0.5m 外接矩形方块锯齿）
+        Eigen::Vector3d lmin(1e9, 1e9, 1e9);
+        Eigen::Vector3d lmax(-1e9, -1e9, -1e9);
+        const Eigen::Matrix3d Rt = anchor.R.transpose();
+        std::vector<cv::Point2f> pts_2d;
+        if (anchor.type == NDTType::PLANAR) pts_2d.reserve(pts.size());
+        for (const auto& p : pts) {
+            Eigen::Vector3d pl = Rt * (p - anchor.mu);
+            lmin = lmin.cwiseMin(pl);
+            lmax = lmax.cwiseMax(pl);
+            if (anchor.type == NDTType::PLANAR) {
+                pts_2d.emplace_back(static_cast<float>(pl.x()), static_cast<float>(pl.y()));
+            }
+        }
+        anchor.local_min = lmin;
+        anchor.local_max = lmax;
+
+        if (anchor.type == NDTType::PLANAR && pts_2d.size() >= 3) {
+            std::vector<cv::Point2f> hull_ccw;
+            cv::convexHull(pts_2d, hull_ccw, /*clockwise=*/false, /*returnPoints=*/true);
+            if (hull_ccw.size() >= 3) {
+                Eigen::Vector2d centroid = Eigen::Vector2d::Zero();
+                for (const auto& hp : hull_ccw) centroid += Eigen::Vector2d(hp.x, hp.y);
+                centroid /= static_cast<double>(hull_ccw.size());
+
+                anchor.planar_hull.reserve(hull_ccw.size());
+                const double half_box_lim = 0.56 * opt_.voxel_size;
+                for (const auto& hp : hull_ccw) {
+                    Eigen::Vector2d v(hp.x, hp.y);
+                    Eigen::Vector2d dir = v - centroid;
+                    double nrm = dir.norm();
+                    if (nrm > 1e-6) {
+                        v += dir * (opt_.planar_patch_margin / nrm);
+                    }
+                    v.x() = std::clamp(v.x(), -half_box_lim, half_box_lim);
+                    v.y() = std::clamp(v.y(), -half_box_lim, half_box_lim);
+                    anchor.planar_hull.push_back(v);
+                }
+            }
+        }
+
+        // 仅对 Linear / Volumetric 留存子采样点以控制内存（Planar 靠切平面射线求交，不需留点）
+        if (anchor.type != NDTType::PLANAR) {
+            if (static_cast<int>(pts.size()) <= opt_.max_pts_per_volumetric) {
+                anchor.pts_world = std::move(pts);
+            } else {
+                anchor.pts_world.reserve(opt_.max_pts_per_volumetric);
+                double step = static_cast<double>(pts.size()) / static_cast<double>(opt_.max_pts_per_volumetric);
+                for (int i = 0; i < opt_.max_pts_per_volumetric; ++i) {
+                    size_t idx = std::min(pts.size() - 1, static_cast<size_t>(i * step));
+                    anchor.pts_world.push_back(pts[idx]);
+                }
+            }
+        }
+
+        if (anchor.type == NDTType::PLANAR) {
+            planar_anchor_ids_.push_back(anchor.id);
+        } else {
+            non_planar_anchor_ids_.push_back(anchor.id);
+        }
+        anchors_.push_back(std::move(anchor));
+    }
+
+    stats_.total_voxels = anchors_.size();
+    LOG(INFO) << "[NDTAnchor] Built 0.5m NDT map from " << global_cloud->size() << " pts -> "
+              << stats_.total_voxels << " voxels (Planar=" << stats_.planar_voxels
+              << ", Linear=" << stats_.linear_voxels << ", Volumetric=" << stats_.volumetric_voxels << ")";
+}
+
+void NDTAnchorMap::RasterizePlanarForView(OfflineView& view, bool render_class_vis) const {
+    const int W = view.width;
+    const int H = view.height;
+    view.planar_depth = cv::Mat::zeros(H, W, CV_32FC1);
+    view.planar_vid = cv::Mat(H, W, CV_32SC1, cv::Scalar(-1));
+
+    const Eigen::Matrix3d R_wc = view.R_wc;
+    const Eigen::Vector3d t_wc = view.t_wc;
+    const Eigen::Matrix3d R_cw = R_wc.transpose();
+    const Eigen::Vector3d t_cw = -R_cw * t_wc;
+
+    const double fx = view.fx, fy = view.fy, cx = view.cx, cy = view.cy;
+    const double inv_fx = 1.0 / fx, inv_fy = 1.0 / fy;
+    const double margin = opt_.planar_patch_margin;
+    const double half_box_limit = 0.62 * opt_.voxel_size;
+
+    const float fx_f = static_cast<float>(fx), fy_f = static_cast<float>(fy);
+    const float cx_f = static_cast<float>(cx), cy_f = static_cast<float>(cy);
+    const float inv_fx_f = static_cast<float>(inv_fx), inv_fy_f = static_cast<float>(inv_fy);
+    const float min_depth_f = static_cast<float>(opt_.min_depth);
+    const float max_depth_f = static_cast<float>(opt_.max_depth);
+    const float occ_tol_f = static_cast<float>(opt_.occ_depth_tol);
+
+    for (int aid : planar_anchor_ids_) {
+        const auto& anchor = anchors_[aid];
+
+        Eigen::Vector3d mu_c = R_cw * anchor.mu + t_cw;
+        if (mu_c.z() < opt_.min_depth - opt_.voxel_size || mu_c.z() > opt_.max_depth + opt_.voxel_size) {
+            continue;
+        }
+
+        // 粗略视锥裁剪
+        if (mu_c.z() > 0.2) {
+            double pad = opt_.voxel_size * 1.6;
+            double ux = fx * mu_c.x() / mu_c.z() + cx;
+            double uy = fy * mu_c.y() / mu_c.z() + cy;
+            double r_px = std::max(fx, fy) * pad / mu_c.z();
+            if (ux + r_px < 0 || ux - r_px >= W || uy + r_px < 0 || uy - r_px >= H) continue;
+        }
+
+        // 面向相机的平面法向与掠射角剔除
+        Eigen::Vector3d n_w = anchor.R.col(2);
+        Eigen::Vector3d view_vec = (t_wc - anchor.mu);
+        double dist_to_cam = view_vec.norm();
+        if (dist_to_cam < 1e-4) continue;
+        double cos_inc = n_w.dot(view_vec) / dist_to_cam;
+        if (std::abs(cos_inc) < 0.08) continue;  // 几乎平行视线（< 5度），跳过防拉伸
+
+        const Eigen::Vector3d t1_w = anchor.R.col(0);
+        const Eigen::Vector3d t2_w = anchor.R.col(1);
+        double u_lo = std::max(-half_box_limit, anchor.local_min.x() - margin);
+        double u_hi = std::min(half_box_limit, anchor.local_max.x() + margin);
+        double v_lo = std::max(-half_box_limit, anchor.local_min.y() - margin);
+        double v_hi = std::min(half_box_limit, anchor.local_max.y() + margin);
+        if (u_hi <= u_lo || v_hi <= v_lo) continue;
+
+        // 投影 2D 凸包顶点（或回退四矩形角点）计算紧凑 2D bbox
+        double min_x = 1e9, max_x = -1e9, min_y = 1e9, max_y = -1e9;
+        int valid_corners = 0;
+        const bool use_hull = (anchor.planar_hull.size() >= 3);
+        if (use_hull) {
+            for (const auto& hv : anchor.planar_hull) {
+                Eigen::Vector3d cw = anchor.mu + hv.x() * t1_w + hv.y() * t2_w;
+                Eigen::Vector3d cc = R_cw * cw + t_cw;
+                if (cc.z() <= 0.1) continue;
+                double px = fx * cc.x() / cc.z() + cx;
+                double py = fy * cc.y() / cc.z() + cy;
+                min_x = std::min(min_x, px);
+                max_x = std::max(max_x, px);
+                min_y = std::min(min_y, py);
+                max_y = std::max(max_y, py);
+                valid_corners++;
+            }
+        } else {
+            std::array<Eigen::Vector3d, 4> corners = {
+                anchor.mu + u_lo * t1_w + v_lo * t2_w,
+                anchor.mu + u_hi * t1_w + v_lo * t2_w,
+                anchor.mu + u_hi * t1_w + v_hi * t2_w,
+                anchor.mu + u_lo * t1_w + v_hi * t2_w,
+            };
+            for (const auto& cw : corners) {
+                Eigen::Vector3d cc = R_cw * cw + t_cw;
+                if (cc.z() <= 0.1) continue;
+                double px = fx * cc.x() / cc.z() + cx;
+                double py = fy * cc.y() / cc.z() + cy;
+                min_x = std::min(min_x, px);
+                max_x = std::max(max_x, px);
+                min_y = std::min(min_y, py);
+                max_y = std::max(max_y, py);
+                valid_corners++;
+            }
+        }
+        if (valid_corners < 2) continue;
+
+        int x0 = std::max(0, static_cast<int>(std::floor(min_x)));
+        int x1 = std::min(W - 1, static_cast<int>(std::ceil(max_x)));
+        int y0 = std::max(0, static_cast<int>(std::floor(min_y)));
+        int y1 = std::min(H - 1, static_cast<int>(std::ceil(max_y)));
+        if (x0 > x1 || y0 > y1) continue;
+        // 避免极近距离单面片爆屏卡顿
+        if ((x1 - x0) > W * 0.6 || (y1 - y0) > H * 0.6) continue;
+
+        // 精确射线-平面求交光栅化（float 增量步进 + 切平面 2D 凸包内点判定）
+        const Eigen::Vector3f n_c = (R_cw * n_w).cast<float>();
+        const Eigen::Vector3f t1_c = (R_cw * t1_w).cast<float>();
+        const Eigen::Vector3f t2_c = (R_cw * t2_w).cast<float>();
+        const Eigen::Vector3f mu_cf = mu_c.cast<float>();
+        const float num = n_c.dot(mu_cf);
+        const float u_lo_f = static_cast<float>(u_lo), u_hi_f = static_cast<float>(u_hi);
+        const float v_lo_f = static_cast<float>(v_lo), v_hi_f = static_cast<float>(v_hi);
+        const float rx0 = (static_cast<float>(x0) - cx_f) * inv_fx_f;
+        const float denom_step_x = n_c.x() * inv_fx_f;
+
+        // 预准备 float 凸包边方程（减少内层循环开销）
+        float hull_orient = 1.0f;
+        const size_t nh = use_hull ? anchor.planar_hull.size() : 0;
+        std::vector<float> hx(nh), hy(nh), hdx(nh), hdy(nh);
+        if (use_hull) {
+            for (size_t e = 0; e < nh; ++e) {
+                hx[e] = static_cast<float>(anchor.planar_hull[e].x());
+                hy[e] = static_cast<float>(anchor.planar_hull[e].y());
+            }
+            for (size_t e = 0; e < nh; ++e) {
+                size_t en = (e + 1) % nh;
+                hdx[e] = hx[en] - hx[e];
+                hdy[e] = hy[en] - hy[e];
+            }
+            float cr0 = hdx[0] * (hy[2] - hy[0]) - hdy[0] * (hx[2] - hx[0]);
+            hull_orient = (cr0 >= 0.0f) ? 1.0f : -1.0f;
+        }
+
+        for (int y = y0; y <= y1; ++y) {
+            float* d_row = view.planar_depth.ptr<float>(y);
+            int32_t* vid_row = view.planar_vid.ptr<int32_t>(y);
+            const float ry = (static_cast<float>(y) - cy_f) * inv_fy_f;
+            float rx = rx0;
+            float denom = n_c.x() * rx0 + n_c.y() * ry + n_c.z();
+            for (int x = x0; x <= x1; ++x, rx += inv_fx_f, denom += denom_step_x) {
+                if (std::abs(denom) < 1e-6f) continue;
+                const float t = num / denom;
+                if (t < min_depth_f || t > max_depth_f) continue;
+
+                const float cur_d = d_row[x];
+                if (cur_d > 0.0f && t >= cur_d) continue;
+
+                const float dx = rx * t - mu_cf.x();
+                const float dy = ry * t - mu_cf.y();
+                const float dz = t - mu_cf.z();
+                const float u_loc = dx * t1_c.x() + dy * t1_c.y() + dz * t1_c.z();
+                if (u_loc < u_lo_f || u_loc > u_hi_f) continue;
+                const float v_loc = dx * t2_c.x() + dy * t2_c.y() + dz * t2_c.z();
+                if (v_loc < v_lo_f || v_loc > v_hi_f) continue;
+
+                if (use_hull) {
+                    bool inside = true;
+                    for (size_t e = 0; e < nh; ++e) {
+                        float cr = hdx[e] * (v_loc - hy[e]) - hdy[e] * (u_loc - hx[e]);
+                        if (cr * hull_orient < -1e-5f) {
+                            inside = false;
+                            break;
+                        }
+                    }
+                    if (!inside) continue;
+                }
+
+                d_row[x] = t;
+                vid_row[x] = anchor.id;
+            }
+        }
+    }
+
+    // 生成融合深度图 fused_depth: 以 Planar 硬遮挡深度为基础，叠加前景可见的 Linear/Volumetric 点云与原始稀疏雷达深度
+    view.fused_depth = view.planar_depth.clone();
+    const Eigen::Matrix3f R_cw_f = R_cw.cast<float>();
+    for (int aid : non_planar_anchor_ids_) {
+        const auto& anchor = anchors_[aid];
+        // Subtract t_wc in double precision first to avoid cancellation at large world coordinates
+        Eigen::Vector3f mu_cf = R_cw_f * (anchor.mu - t_wc).cast<float>();
+        if (mu_cf.z() < min_depth_f - static_cast<float>(opt_.voxel_size) ||
+            mu_cf.z() > max_depth_f + static_cast<float>(opt_.voxel_size)) {
+            continue;
+        }
+        for (const auto& pw : anchor.pts_world) {
+            Eigen::Vector3f pc = R_cw_f * (pw - t_wc).cast<float>();
+            const float d = pc.z();
+            if (d < min_depth_f || d > max_depth_f) continue;
+            const float inv_d = 1.0f / d;
+            const int u = static_cast<int>(std::lround(fx_f * pc.x() * inv_d + cx_f));
+            const int v = static_cast<int>(std::lround(fy_f * pc.y() * inv_d + cy_f));
+            if (u < 0 || u >= W || v < 0 || v >= H) continue;
+            const float pd = view.planar_depth.ptr<float>(v)[u];
+            // 仅叠加位于 Planar 前景（或 Planar 无覆盖处）的点，绝不穿墙
+            if (pd > 0.0f && d > pd + occ_tol_f) continue;
+            float& fd = view.fused_depth.ptr<float>(v)[u];
+            if (fd == 0.0f || d < fd) {
+                fd = d;
+            }
+        }
+    }
+    if (!view.sparse_depth.empty()) {
+        for (int y = 0; y < H; ++y) {
+            const float* sptr = view.sparse_depth.ptr<float>(y);
+            const float* pptr = view.planar_depth.ptr<float>(y);
+            float* fptr = view.fused_depth.ptr<float>(y);
+            for (int x = 0; x < W; ++x) {
+                float sd = sptr[x];
+                if (sd <= 0.0f || sd > static_cast<float>(opt_.max_depth)) continue;
+                float pd = pptr[x];
+                if (pd > 0.0f && sd > pd + static_cast<float>(opt_.occ_depth_tol)) continue;
+                if (fptr[x] == 0.0f || sd < fptr[x]) {
+                    fptr[x] = sd;
+                }
+            }
+        }
+    }
+
+    if (render_class_vis) {
+        RasterizeClassVisForView(view);
+    }
+}
+
+void NDTAnchorMap::RasterizeClassVisForView(OfflineView& view) const {
+    const int W = view.width;
+    const int H = view.height;
+    cv::Mat class_mask(H, W, CV_8UC3, cv::Scalar(0, 0, 0));
+    cv::Mat zbuf = view.planar_depth.clone();
+
+    // 1. 先绘制 Planar 像素（绿色）
+    for (int y = 0; y < H; ++y) {
+        const int32_t* vid_row = view.planar_vid.ptr<int32_t>(y);
+        cv::Vec3b* c_row = class_mask.ptr<cv::Vec3b>(y);
+        for (int x = 0; x < W; ++x) {
+            if (vid_row[x] >= 0) {
+                c_row[x] = cv::Vec3b(60, 220, 60);  // BGR: Green = Planar
+            }
+        }
+    }
+
+    // 2. 叠加前景可见的 Linear（蓝色）和 Volumetric（红色）点云圆点，直观展示三类几何划分
+    const Eigen::Matrix3d R_cw = view.R_wc.transpose();
+    const Eigen::Vector3d t_cw = -R_cw * view.t_wc;
+    const double fx = view.fx, fy = view.fy, cx = view.cx, cy = view.cy;
+
+    for (int aid : non_planar_anchor_ids_) {
+        const auto& anchor = anchors_[aid];
+        Eigen::Vector3d mu_c = R_cw * anchor.mu + t_cw;
+        if (mu_c.z() < opt_.min_depth - opt_.voxel_size || mu_c.z() > opt_.max_depth + opt_.voxel_size) continue;
+
+        cv::Vec3b col = (anchor.type == NDTType::LINEAR) ? cv::Vec3b(255, 140, 40) : cv::Vec3b(50, 60, 245);
+        for (const auto& pw : anchor.pts_world) {
+            Eigen::Vector3d pc = R_cw * pw + t_cw;
+            double d = pc.z();
+            if (d < opt_.min_depth || d > opt_.max_depth) continue;
+            int u = static_cast<int>(std::round(fx * pc.x() / d + cx));
+            int v = static_cast<int>(std::round(fy * pc.y() / d + cy));
+            if (u < 1 || u >= W - 1 || v < 1 || v >= H - 1) continue;
+            float pd = view.planar_depth.at<float>(v, u);
+            if (pd > 0.0f && static_cast<float>(d) > pd + static_cast<float>(opt_.occ_depth_tol)) continue;
+
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    float& zd = zbuf.at<float>(v + dy, u + dx);
+                    if (zd == 0.0f || static_cast<float>(d) <= zd + 0.15f) {
+                        zd = static_cast<float>(d);
+                        class_mask.at<cv::Vec3b>(v + dy, u + dx) = col;
+                    }
+                }
+            }
+        }
+    }
+
+    // 与原图半透明混合
+    cv::Mat blended = view.image_bgr.clone();
+    for (int y = 0; y < H; ++y) {
+        const cv::Vec3b* mptr = class_mask.ptr<cv::Vec3b>(y);
+        cv::Vec3b* bptr = blended.ptr<cv::Vec3b>(y);
+        for (int x = 0; x < W; ++x) {
+            if (mptr[x][0] != 0 || mptr[x][1] != 0 || mptr[x][2] != 0) {
+                bptr[x][0] = static_cast<uint8_t>(0.45 * bptr[x][0] + 0.55 * mptr[x][0]);
+                bptr[x][1] = static_cast<uint8_t>(0.45 * bptr[x][1] + 0.55 * mptr[x][1]);
+                bptr[x][2] = static_cast<uint8_t>(0.45 * bptr[x][2] + 0.55 * mptr[x][2]);
+            }
+        }
+    }
+    view.ndt_class_vis = blended;
+}
+
+void NDTAnchorMap::RenderViewsOcclusionAndDepth(std::vector<OfflineView>& views,
+                                                const std::vector<int>& vis_view_indices) {
+    std::vector<bool> need_vis(views.size(), false);
+    for (int idx : vis_view_indices) {
+        if (idx >= 0 && idx < static_cast<int>(views.size())) {
+            need_vis[idx] = true;
+        }
+    }
+
+    const int n_views = static_cast<int>(views.size());
+#pragma omp parallel for schedule(dynamic)
+    for (int i = 0; i < n_views; ++i) {
+        if (!views[i].is_train && !need_vis[i]) continue;
+        RasterizePlanarForView(views[i], need_vis[i]);
+    }
+}
+
+std::vector<InitialSubGaussian> NDTAnchorMap::SpawnInitialGaussians(std::vector<OfflineView>& views,
+                                                                    bool add_completion_free_gs) {
+    std::vector<InitialSubGaussian> result;
+    stats_.visible_planar_voxels = 0;
+    stats_.init_planar_gs = 0;
+    stats_.init_linear_gs = 0;
+    stats_.init_volumetric_gs = 0;
+    stats_.init_free_gs = 0;
+
+    if (anchors_.empty() || views.empty()) return result;
+
+    // 收集所有训练视角索引
+    std::vector<int> train_indices;
+    train_indices.reserve(views.size());
+    for (int i = 0; i < static_cast<int>(views.size()); ++i) {
+        if (views[i].is_train && !views[i].planar_vid.empty()) {
+            train_indices.push_back(i);
+        }
+    }
+    if (train_indices.empty()) return result;
+
+    // =========================================================================
+    // 1. Planar NDT 体素：找每个 Planar 锚点的最佳视角 + 图像梯度驱动射线求交采样
+    // =========================================================================
+    struct BestViewInfo {
+        int view_idx = -1;
+        double score = -1.0;
+    };
+    std::vector<BestViewInfo> best_view_for_anchor(anchors_.size());
+
+    // 统计每个 (anchor, view) 的可见像素数
+    for (int vi : train_indices) {
+        const auto& view = views[vi];
+        std::unordered_map<int, int> pixel_counts;
+        pixel_counts.reserve(2048);
+        for (int y = 0; y < view.height; ++y) {
+            const int32_t* vid_row = view.planar_vid.ptr<int32_t>(y);
+            for (int x = 0; x < view.width; ++x) {
+                int vid = vid_row[x];
+                if (vid >= 0) pixel_counts[vid]++;
+            }
+        }
+        for (const auto& kv : pixel_counts) {
+            int aid = kv.first;
+            int cnt = kv.second;
+            const auto& anchor = anchors_[aid];
+            Eigen::Vector3d dir = (view.t_wc - anchor.mu);
+            double dist = std::max(dir.norm(), 0.5);
+            double cos_inc = std::abs(anchor.R.col(2).dot(dir) / dist);
+            double score = static_cast<double>(cnt) * (0.3 + 0.7 * cos_inc);
+            if (score > best_view_for_anchor[aid].score) {
+                best_view_for_anchor[aid] = {vi, score};
+            }
+        }
+    }
+
+    // 按最佳视角分组，每帧只算一次 Sobel 梯度（OpenMP 按视角并行，保持确定性归并顺序）
+    std::unordered_map<int, std::vector<int>> view_to_planars;
+    for (int aid : planar_anchor_ids_) {
+        if (best_view_for_anchor[aid].view_idx >= 0) {
+            view_to_planars[best_view_for_anchor[aid].view_idx].push_back(aid);
+            stats_.visible_planar_voxels++;
+        }
+    }
+
+    std::vector<int> planar_view_keys;
+    planar_view_keys.reserve(view_to_planars.size());
+    for (const auto& kv : view_to_planars) {
+        planar_view_keys.push_back(kv.first);
+    }
+    std::sort(planar_view_keys.begin(), planar_view_keys.end());
+
+    std::vector<std::vector<InitialSubGaussian>> planar_per_view(planar_view_keys.size());
+#pragma omp parallel for schedule(dynamic)
+    for (int idx_v = 0; idx_v < static_cast<int>(planar_view_keys.size()); ++idx_v) {
+        const int view_idx = planar_view_keys[idx_v];
+        const auto& anchor_ids = view_to_planars.at(view_idx);
+        const auto& view = views[view_idx];
+        const int W = view.width;
+        const int H = view.height;
+        const double fx = view.fx, fy = view.fy, cx = view.cx, cy = view.cy;
+        const double focal = 0.5 * (fx + fy);
+
+        cv::Mat gray, gx, gy, grad_mag;
+        cv::cvtColor(view.image_bgr, gray, cv::COLOR_BGR2GRAY);
+        cv::Sobel(gray, gx, CV_32F, 1, 0, 3);
+        cv::Sobel(gray, gy, CV_32F, 0, 1, 3);
+        cv::magnitude(gx, gy, grad_mag);
+
+        // 收集该帧内属于每个最佳绑定 anchor 的所有像素
+        std::unordered_map<int, std::vector<cv::Point>> anchor_pixels;
+        anchor_pixels.reserve(anchor_ids.size());
+        for (int aid : anchor_ids) {
+            anchor_pixels[aid] = {};
+        }
+
+        for (int y = 0; y < H; ++y) {
+            const int32_t* vid_row = view.planar_vid.ptr<int32_t>(y);
+            for (int x = 0; x < W; ++x) {
+                int vid = vid_row[x];
+                if (vid >= 0 && best_view_for_anchor[vid].view_idx == view_idx) {
+                    anchor_pixels[vid].emplace_back(x, y);
+                }
+            }
+        }
+
+        auto& local_out = planar_per_view[idx_v];
+        local_out.reserve(anchor_ids.size() * 8);
+        const int fine = std::max(1, opt_.planar_fine_stride);
+        const int coarse = std::max(fine, opt_.planar_coarse_stride);
+
+        for (int aid : anchor_ids) {
+            const auto& pts_px = anchor_pixels[aid];
+            if (pts_px.empty()) continue;
+            const auto& anchor = anchors_[aid];
+            const Eigen::Matrix3d Rt = anchor.R.transpose();
+
+            // 自适应采样：高梯度像素按 fine_stride，低纹理按 coarse_stride
+            std::vector<std::pair<cv::Point, int>> chosen;
+            chosen.reserve(opt_.max_gaussians_per_planar);
+
+            for (const auto& pt : pts_px) {
+                float g = grad_mag.at<float>(pt.y, pt.x);
+                bool high_grad = (g >= opt_.grad_threshold);
+                int stride = high_grad ? fine : coarse;
+                if ((pt.x % stride == 0) && (pt.y % stride == 0)) {
+                    chosen.emplace_back(pt, stride);
+                }
+            }
+
+            // 兜底：若体素太远导致整除点一个没命中，取质心像素
+            if (chosen.empty()) {
+                chosen.emplace_back(pts_px[pts_px.size() / 2], coarse);
+            }
+
+            // 超出单体素上限时均匀下采样
+            if (static_cast<int>(chosen.size()) > opt_.max_gaussians_per_planar) {
+                std::vector<std::pair<cv::Point, int>> sub;
+                sub.reserve(opt_.max_gaussians_per_planar);
+                double step = static_cast<double>(chosen.size()) / static_cast<double>(opt_.max_gaussians_per_planar);
+                for (int k = 0; k < opt_.max_gaussians_per_planar; ++k) {
+                    size_t idx = std::min(chosen.size() - 1, static_cast<size_t>(k * step));
+                    sub.push_back(chosen[idx]);
+                }
+                chosen.swap(sub);
+            }
+
+            for (const auto& item : chosen) {
+                int x = item.first.x;
+                int y = item.first.y;
+                int stride = item.second;
+                float d = view.planar_depth.at<float>(y, x);
+                if (d <= 0.0f) continue;
+
+                Eigen::Vector3d p_c((x - cx) * d / fx, (y - cy) * d / fy, d);
+                Eigen::Vector3d p_w = view.R_wc * p_c + view.t_wc;
+                Eigen::Vector3d loc = Rt * (p_w - anchor.mu);
+                // 精确投影在父切平面上，w = 0
+                loc.z() = 0.0;
+                p_w = anchor.mu + anchor.R * loc;
+
+                // 入射角尺度补偿：防止近景低视角地面因透视压缩出现黑缝
+                Eigen::Vector3d cam_dir = (view.t_wc - p_w).normalized();
+                double cos_inc = std::clamp(std::abs(anchor.R.col(2).dot(cam_dir)), 0.25, 1.0);
+                double angle_boost = std::min(1.0 / std::sqrt(cos_inc), 2.0);
+                double s_tan = std::clamp(1.05 * static_cast<double>(stride) * d / focal * angle_boost, 0.010, 0.22);
+                double s_nor = std::clamp(0.08 * s_tan, 0.001, 0.004);
+
+                InitialSubGaussian g;
+                g.parent_ndt_id = aid;
+                g.source = SubGaussianSource::PLANAR_RAY;
+                g.pos_world = p_w;
+                g.local_offset = loc;
+                g.color_rgb = SampleBilinearRGB(view.image_bgr, x, y);
+                g.scale = Eigen::Vector3d(s_tan, s_tan, s_nor);
+                g.opacity = 0.70f;
+                local_out.push_back(std::move(g));
+            }
+        }
+    }
+    size_t total_planar_gs = 0;
+    for (const auto& chunk : planar_per_view) total_planar_gs += chunk.size();
+    result.reserve(result.size() + total_planar_gs);
+    for (auto& chunk : planar_per_view) {
+        stats_.init_planar_gs += chunk.size();
+        result.insert(result.end(), std::make_move_iterator(chunk.begin()), std::make_move_iterator(chunk.end()));
+    }
+
+    // =========================================================================
+    // 2. Linear & Volumetric NDT 体素：用体素内全局点云 + Planar 硬遮挡校验着色（OpenMP 并行）
+    // =========================================================================
+    std::vector<Eigen::Matrix3d> R_cw_list(views.size());
+    std::vector<Eigen::Vector3d> t_cw_list(views.size());
+    for (int vi : train_indices) {
+        R_cw_list[vi] = views[vi].R_wc.transpose();
+        t_cw_list[vi] = -R_cw_list[vi] * views[vi].t_wc;
+    }
+
+    const int n_non_planar = static_cast<int>(non_planar_anchor_ids_.size());
+    std::vector<std::vector<InitialSubGaussian>> non_planar_per_anchor(n_non_planar);
+    size_t linear_cnt = 0, vol_cnt = 0;
+#pragma omp parallel for schedule(dynamic, 64) reduction(+ : linear_cnt, vol_cnt)
+    for (int idx_a = 0; idx_a < n_non_planar; ++idx_a) {
+        const auto& anchor = anchors_[non_planar_anchor_ids_[idx_a]];
+        if (anchor.pts_world.empty()) continue;
+
+        // 先做体素中心级视锥粗筛选，只保留可能看到该体素的训练帧
+        std::vector<int> cand_views;
+        cand_views.reserve(16);
+        for (int vi : train_indices) {
+            Eigen::Vector3d mc = R_cw_list[vi] * anchor.mu + t_cw_list[vi];
+            if (mc.z() < opt_.min_depth - opt_.voxel_size || mc.z() > opt_.max_depth + opt_.voxel_size) continue;
+            if (mc.z() > 0.2) {
+                const auto& v = views[vi];
+                double ux = v.fx * mc.x() / mc.z() + v.cx;
+                double uy = v.fy * mc.y() / mc.z() + v.cy;
+                double r_px = std::max(v.fx, v.fy) * (opt_.voxel_size * 1.6) / mc.z();
+                if (ux + r_px < 0 || ux - r_px >= v.width || uy + r_px < 0 || uy - r_px >= v.height) continue;
+            }
+            cand_views.push_back(vi);
+        }
+        if (cand_views.empty()) continue;
+
+        auto& local_out = non_planar_per_anchor[idx_a];
+        local_out.reserve(anchor.pts_world.size());
+        const Eigen::Matrix3d Rt = anchor.R.transpose();
+        for (const auto& pw : anchor.pts_world) {
+            int best_vi = -1;
+            double best_d = 1e9;
+            double best_u = 0.0, best_v = 0.0;
+
+            for (int vi : cand_views) {
+                const auto& view = views[vi];
+                Eigen::Vector3d pc = R_cw_list[vi] * pw + t_cw_list[vi];
+                double d = pc.z();
+                if (d < opt_.min_depth || d > opt_.max_depth || d >= best_d) continue;
+
+                double u = view.fx * pc.x() / d + view.cx;
+                double v = view.fy * pc.y() / d + view.cy;
+                int iu = static_cast<int>(std::round(u));
+                int iv = static_cast<int>(std::round(v));
+                if (iu < 0 || iu >= view.width || iv < 0 || iv >= view.height) continue;
+
+                // Planar 硬遮挡校验：被前景墙面挡住的点严禁着色！
+                float pd = view.planar_depth.ptr<float>(iv)[iu];
+                if (pd > 0.0f && static_cast<float>(d) > pd + static_cast<float>(opt_.occ_depth_tol)) continue;
+                // 稀疏雷达（如 Mid-360）Planar 空洞处使用 PromptDA 稠密深度做防穿墙兜底校验
+                if (pd <= 0.0f && !view.promptda_sparse.empty()) {
+                    float pda_d = view.promptda_sparse.ptr<float>(iv)[iu];
+                    if (pda_d > 0.2f && static_cast<float>(d) > pda_d + std::max(0.35f, 0.12f * pda_d)) continue;
+                }
+
+                best_d = d;
+                best_vi = vi;
+                best_u = u;
+                best_v = v;
+            }
+
+            if (best_vi < 0) continue;
+
+            const auto& view = views[best_vi];
+            double focal = 0.5 * (view.fx + view.fy);
+            double s = std::clamp(2.2 * best_d / focal, 0.015, 0.09);
+
+            InitialSubGaussian g;
+            g.parent_ndt_id = anchor.id;
+            g.source = (anchor.type == NDTType::LINEAR) ? SubGaussianSource::LINEAR_PTS
+                                                        : SubGaussianSource::VOLUMETRIC_PTS;
+            g.pos_world = pw;
+            g.local_offset = Rt * (pw - anchor.mu);
+            g.color_rgb = SampleBilinearRGB(view.image_bgr, best_u, best_v);
+            if (anchor.type == NDTType::LINEAR) {
+                g.scale = Eigen::Vector3d(s * 1.4, s * 0.7, s * 0.7);
+                linear_cnt++;
+            } else {
+                g.scale = Eigen::Vector3d(s, s, s);
+                vol_cnt++;
+            }
+            g.opacity = 0.45f;
+            local_out.push_back(std::move(g));
+        }
+    }
+    stats_.init_linear_gs = linear_cnt;
+    stats_.init_volumetric_gs = vol_cnt;
+    result.reserve(result.size() + linear_cnt + vol_cnt);
+    for (auto& chunk : non_planar_per_anchor) {
+        result.insert(result.end(), std::make_move_iterator(chunk.begin()), std::make_move_iterator(chunk.end()));
+    }
+
+    // =========================================================================
+    // 3. 盲区补全 Free Gaussians（仅在 Planar/Fused 均无覆盖的区域补充，OpenMP 并行）
+    // =========================================================================
+    if (add_completion_free_gs) {
+        const int ps = std::max(4, opt_.completion_patch_size);
+        const int n_train = static_cast<int>(train_indices.size());
+        std::vector<std::vector<InitialSubGaussian>> free_per_view(n_train);
+#pragma omp parallel for schedule(dynamic)
+        for (int ti = 0; ti < n_train; ++ti) {
+            const auto& view = views[train_indices[ti]];
+            // 方案 A：优先使用经过鲁棒米制对齐的 PromptDA-Large 深度，其次回退 SPNet
+            const cv::Mat& comp = !view.promptda_sparse.empty()
+                                      ? view.promptda_sparse
+                                      : (!view.completed_sparse.empty() ? view.completed_sparse : view.completed_fused);
+            if (comp.empty()) continue;
+
+            cv::Mat dgx, dgy, dedge;
+            cv::Sobel(comp, dgx, CV_32F, 1, 0, 3);
+            cv::Sobel(comp, dgy, CV_32F, 0, 1, 3);
+            cv::magnitude(dgx, dgy, dedge);
+
+            auto& local_out = free_per_view[ti];
+            const double focal = 0.5 * (view.fx + view.fy);
+            for (int y0 = 0; y0 < view.height; y0 += ps) {
+                for (int x0 = 0; x0 < view.width; x0 += ps) {
+                    int y1 = std::min(y0 + ps, view.height);
+                    int x1 = std::min(x0 + ps, view.width);
+
+                    // 若该 patch 已有 Planar 或 Fused 深度覆盖，跳过，不污染雷达已知区域
+                    bool has_lidar = false;
+                    float best_d = 1e9f;
+                    int bx = -1, by = -1;
+                    for (int y = y0; y < y1 && !has_lidar; ++y) {
+                        const float* fptr = view.fused_depth.ptr<float>(y);
+                        const float* cptr = comp.ptr<float>(y);
+                        const float* eptr = dedge.ptr<float>(y);
+                        for (int x = x0; x < x1; ++x) {
+                            if (fptr[x] > 0.0f) {
+                                has_lidar = true;
+                                break;
+                            }
+                            float cd = cptr[x];
+                            if (cd > static_cast<float>(opt_.min_depth) &&
+                                cd < static_cast<float>(opt_.completion_max_depth) && eptr[x] < 0.25f) {
+                                if (cd < best_d) {
+                                    best_d = cd;
+                                    bx = x;
+                                    by = y;
+                                }
+                            }
+                        }
+                    }
+                    if (has_lidar || bx < 0) continue;
+
+                    Eigen::Vector3d pc((bx - view.cx) * best_d / view.fx, (by - view.cy) * best_d / view.fy, best_d);
+                    Eigen::Vector3d pw = view.R_wc * pc + view.t_wc;
+                    double s = std::clamp(0.8 * static_cast<double>(ps) * best_d / focal, 0.03, 0.35);
+
+                    InitialSubGaussian g;
+                    g.parent_ndt_id = -1;
+                    g.source = SubGaussianSource::FREE_COMPLETION;
+                    g.pos_world = pw;
+                    g.color_rgb = SampleBilinearRGB(view.image_bgr, bx, by);
+                    g.scale = Eigen::Vector3d(s, s, s);
+                    g.opacity = 0.25f;
+                    local_out.push_back(std::move(g));
+                }
+            }
+        }
+        // 空间 8cm 网格去重：防止多视角在稀疏雷达盲区堆叠重复的模糊 Free 高斯
+        struct FreeKey {
+            int ix, iy, iz;
+            bool operator==(const FreeKey& o) const { return ix == o.ix && iy == o.iy && iz == o.iz; }
+        };
+        struct FreeKeyHash {
+            size_t operator()(const FreeKey& k) const {
+                size_t h1 = std::hash<int>{}(k.ix);
+                size_t h2 = std::hash<int>{}(k.iy);
+                size_t h3 = std::hash<int>{}(k.iz);
+                return h1 ^ (h2 * 2654435761u) ^ (h3 * 40503u);
+            }
+        };
+        const double inv_free_res = 1.0 / 0.08;
+        std::unordered_map<FreeKey, InitialSubGaussian, FreeKeyHash> dedup_free;
+        dedup_free.reserve(65536);
+        for (auto& chunk : free_per_view) {
+            for (auto& g : chunk) {
+                FreeKey key{static_cast<int>(std::floor(g.pos_world.x() * inv_free_res)),
+                            static_cast<int>(std::floor(g.pos_world.y() * inv_free_res)),
+                            static_cast<int>(std::floor(g.pos_world.z() * inv_free_res))};
+                auto it = dedup_free.find(key);
+                if (it == dedup_free.end() || g.scale.x() < it->second.scale.x()) {
+                    dedup_free[key] = std::move(g);
+                }
+            }
+        }
+        stats_.init_free_gs = dedup_free.size();
+        result.reserve(result.size() + dedup_free.size());
+        for (auto& kv : dedup_free) {
+            result.push_back(std::move(kv.second));
+        }
+    }
+
+    LOG(INFO) << "[NDTAnchor] Spawned " << result.size() << " initial Gaussians: "
+              << "PlanarRay=" << stats_.init_planar_gs << " (" << stats_.visible_planar_voxels << " visible voxels), "
+              << "LinearPts=" << stats_.init_linear_gs << ", VolumetricPts=" << stats_.init_volumetric_gs
+              << ", FreeCompletion=" << stats_.init_free_gs;
+    return result;
+}
+
+void NDTAnchorMap::SaveStage1DepthAndNDTVis(const OfflineView& view, const std::string& out_path,
+                                            double max_vis_depth) {
+    const int W = view.width;
+    const int H = view.height;
+    const float max_d = static_cast<float>(max_vis_depth);
+    const double total_px = static_cast<double>(W * H);
+
+    auto valid_ratio = [&](const cv::Mat& m) -> double {
+        if (m.empty()) return 0.0;
+        return static_cast<double>(cv::countNonZero(m > 0.05f)) / total_px;
+    };
+
+    // Panel 1: Original RGB
+    cv::Mat p1 = view.image_bgr.clone();
+    DrawPanelTitle(p1, "1. Original RGB (" + view.image_name + ")",
+                   "Res: " + std::to_string(W) + "x" + std::to_string(H));
+
+    // Panel 2: Sparse LiDAR Depth (dilated 1px for visibility)
+    cv::Mat sparse_vis_depth;
+    if (!view.sparse_depth.empty()) {
+        cv::Mat kernel = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3));
+        cv::dilate(view.sparse_depth, sparse_vis_depth, kernel);
+    }
+    cv::Mat p2 = sparse_vis_depth.empty() ? cv::Mat(H, W, CV_8UC3, cv::Scalar(20, 20, 20))
+                                          : ColorizeDepth(sparse_vis_depth, max_d);
+    DrawPanelTitle(p2, "2. Sparse LiDAR Depth (3x3 dilated)",
+                   "Raw coverage: " + FormatPct(valid_ratio(view.sparse_depth)) +
+                       " | Range: 0-" + std::to_string(static_cast<int>(max_d)) + "m");
+
+    // Panel 3: 0.5m NDT Classification Overlay
+    cv::Mat p3 = view.ndt_class_vis.empty() ? view.image_bgr.clone() : view.ndt_class_vis.clone();
+    DrawPanelTitle(p3, "3. 0.5m NDT Classification", "Green=Planar | Blue=Linear | Red=Volumetric");
+
+    // Panel 4: Planar NDT Hard Occlusion Depth
+    cv::Mat p4 = view.planar_depth.empty() ? cv::Mat(H, W, CV_8UC3, cv::Scalar(20, 20, 20))
+                                           : ColorizeDepth(view.planar_depth, max_d);
+    DrawPanelTitle(p4, "4. Planar NDT Hard-Occlusion Depth",
+                   "Coverage: " + FormatPct(valid_ratio(view.planar_depth)) + " (Volumetric trees non-blocking)");
+
+    // Panel 5: SPNet Completion on Sparse Depth
+    cv::Mat p5 = view.completed_sparse.empty() ? cv::Mat(H, W, CV_8UC3, cv::Scalar(30, 30, 30))
+                                               : ColorizeDepth(view.completed_sparse, max_d);
+    DrawPanelTitle(p5, "5. SPNet Completion (Input: Sparse Depth)",
+                   view.completed_sparse.empty() ? "Disabled" : "Dense metric prediction (SPNet)");
+
+    // Panel 6: SPNet Completion on NDT-Fused Depth
+    cv::Mat p6 = view.completed_fused.empty() ? cv::Mat(H, W, CV_8UC3, cv::Scalar(30, 30, 30))
+                                              : ColorizeDepth(view.completed_fused, max_d);
+    DrawPanelTitle(p6, "6. SPNet Completion (Input: NDT-Fused Depth)",
+                   view.completed_fused.empty()
+                       ? ("Fused coverage: " + FormatPct(valid_ratio(view.fused_depth)))
+                       : ("Fused in coverage: " + FormatPct(valid_ratio(view.fused_depth))));
+
+    cv::Mat row1, row2, grid;
+    cv::hconcat(std::vector<cv::Mat>{p1, p2, p3}, row1);
+    cv::hconcat(std::vector<cv::Mat>{p4, p5, p6}, row2);
+    cv::vconcat(row1, row2, grid);
+    cv::imwrite(out_path, grid);
+}
+
+void NDTAnchorMap::SaveStage1SPNetVsPromptDAVis(const OfflineView& view, const std::string& out_path,
+                                                double max_vis_depth) {
+    const int W = view.width;
+    const int H = view.height;
+    const float max_d = static_cast<float>(max_vis_depth);
+
+    auto compute_metrics = [&](const cv::Mat& pred, const cv::Mat& gt) -> std::string {
+        if (pred.empty() || gt.empty()) return "N/A";
+        double sum_abs = 0.0, sum_sq = 0.0;
+        int cnt = 0;
+        for (int y = 0; y < H; ++y) {
+            const float* pptr = pred.ptr<float>(y);
+            const float* gptr = gt.ptr<float>(y);
+            for (int x = 0; x < W; ++x) {
+                float g = gptr[x];
+                float p = pptr[x];
+                if (g > 0.3f && g < max_d && p > 0.1f && std::isfinite(p)) {
+                    double e = std::abs(static_cast<double>(p) - static_cast<double>(g));
+                    sum_abs += e;
+                    sum_sq += e * e;
+                    cnt++;
+                }
+            }
+        }
+        if (cnt == 0) return "N/A";
+        double mae = sum_abs / cnt;
+        double rmse = std::sqrt(sum_sq / cnt);
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(3) << "vs LiDAR: MAE=" << mae << "m, RMSE=" << rmse << "m";
+        return oss.str();
+    };
+
+    // Panel 1: Original RGB
+    cv::Mat p1 = view.image_bgr.clone();
+    DrawPanelTitle(p1, "1. Original RGB (" + view.image_name + ")",
+                   "Range: 0-" + std::to_string(static_cast<int>(max_d)) + "m");
+
+    // Panel 2: SPNet (Input: Sparse LiDAR)
+    cv::Mat p2 = view.completed_sparse.empty() ? cv::Mat(H, W, CV_8UC3, cv::Scalar(25, 25, 25))
+                                               : ColorizeDepth(view.completed_sparse, max_d);
+    DrawPanelTitle(p2, "2. SPNet (Input: Sparse Depth)", compute_metrics(view.completed_sparse, view.sparse_depth));
+
+    // Panel 3: PromptDA-Large Aligned (Input: Sparse LiDAR -> Dense Low-Res Prompt + Robust Alignment)
+    cv::Mat p3 = view.promptda_sparse.empty() ? cv::Mat(H, W, CV_8UC3, cv::Scalar(25, 25, 25))
+                                              : ColorizeDepth(view.promptda_sparse, max_d);
+    DrawPanelTitle(p3, "3. PromptDA-Large + Robust Align (Sparse)",
+                   compute_metrics(view.promptda_sparse, view.sparse_depth));
+
+    // Panel 4: PromptDA-Large Aligned (Input: 0.5m NDT-Fused -> Dense Low-Res Prompt + Robust Alignment)
+    cv::Mat p4 = view.promptda_fused.empty() ? cv::Mat(H, W, CV_8UC3, cv::Scalar(25, 25, 25))
+                                             : ColorizeDepth(view.promptda_fused, max_d);
+    DrawPanelTitle(p4, "4. PromptDA-Large + Robust Align (NDT-Fused)",
+                   compute_metrics(view.promptda_fused, view.sparse_depth));
+
+    // Panel 5: Depth Gradient (Edge Sharpness) of SPNet (Sparse)
+    auto depth_edge_vis = [&](const cv::Mat& d) -> cv::Mat {
+        if (d.empty()) return cv::Mat(H, W, CV_8UC3, cv::Scalar(25, 25, 25));
+        cv::Mat gx, gy, mag, u8, col;
+        cv::Sobel(d, gx, CV_32F, 1, 0, 3);
+        cv::Sobel(d, gy, CV_32F, 0, 1, 3);
+        cv::magnitude(gx, gy, mag);
+        mag.convertTo(u8, CV_8UC1, 255.0 / 1.5);
+        cv::applyColorMap(u8, col, cv::COLORMAP_INFERNO);
+        return col;
+    };
+    cv::Mat p5 = depth_edge_vis(view.completed_sparse);
+    DrawPanelTitle(p5, "5. SPNet Depth Edges (Sobel)", "Bright = sharp depth discontinuity");
+
+    // Panel 6: Depth Gradient (Edge Sharpness) of PromptDA (Sparse Prompt)
+    cv::Mat p6 = depth_edge_vis(!view.promptda_sparse.empty() ? view.promptda_sparse : view.promptda_fused);
+    DrawPanelTitle(p6, "6. PromptDA-Large Depth Edges (Sobel)", "Bright = sharp depth discontinuity");
+
+    cv::Mat row1, row2, grid;
+    cv::hconcat(std::vector<cv::Mat>{p1, p2, p3}, row1);
+    cv::hconcat(std::vector<cv::Mat>{p4, p5, p6}, row2);
+    cv::vconcat(row1, row2, grid);
+    cv::imwrite(out_path, grid);
+}
+
+void NDTAnchorMap::SaveStage1InitAndRenderVis(const OfflineView& view,
+                                              const std::vector<InitialSubGaussian>& init_gs,
+                                              const cv::Mat& iter0_rgb_bgr,
+                                              const cv::Mat& iter0_depth,
+                                              const std::string& out_path,
+                                              double max_vis_depth) {
+    const int W = view.width;
+    const int H = view.height;
+
+    // Panel 1: Projected Initial Sub-Gaussians colored by source
+    cv::Mat p1 = view.image_bgr.clone();
+    p1 *= 0.45;  // darken background so points stand out clearly
+
+    const Eigen::Matrix3d R_cw = view.R_wc.transpose();
+    const Eigen::Vector3d t_cw = -R_cw * view.t_wc;
+    int cnt_p = 0, cnt_l = 0, cnt_v = 0, cnt_f = 0;
+
+    for (const auto& g : init_gs) {
+        Eigen::Vector3d pc = R_cw * g.pos_world + t_cw;
+        double d = pc.z();
+        if (d < 0.3 || d > max_vis_depth) continue;
+        int u = static_cast<int>(std::round(view.fx * pc.x() / d + view.cx));
+        int v = static_cast<int>(std::round(view.fy * pc.y() / d + view.cy));
+        if (u < 1 || u >= W - 1 || v < 1 || v >= H - 1) continue;
+
+        float pd = view.planar_depth.at<float>(v, u);
+        if (pd > 0.0f && static_cast<float>(d) > pd + 0.25f) continue;
+
+        cv::Scalar col;
+        switch (g.source) {
+            case SubGaussianSource::PLANAR_RAY:
+                col = cv::Scalar(60, 235, 60);  // Green
+                cnt_p++;
+                break;
+            case SubGaussianSource::LINEAR_PTS:
+                col = cv::Scalar(255, 160, 40);  // Blue
+                cnt_l++;
+                break;
+            case SubGaussianSource::VOLUMETRIC_PTS:
+                col = cv::Scalar(60, 70, 250);  // Red
+                cnt_v++;
+                break;
+            case SubGaussianSource::FREE_COMPLETION:
+                col = cv::Scalar(0, 230, 255);  // Yellow
+                cnt_f++;
+                break;
+        }
+        cv::circle(p1, cv::Point(u, v), 1, col, -1);
+    }
+    DrawPanelTitle(p1, "1. Init Sub-Gaussians (Visible)",
+                   "G=Planar(" + std::to_string(cnt_p) + ") B=Lin(" + std::to_string(cnt_l) +
+                       ") R=Vol(" + std::to_string(cnt_v) + ") Y=Free(" + std::to_string(cnt_f) + ")");
+
+    // Panel 2: Iter-0 Render RGB (before any optimization!)
+    cv::Mat p2 = iter0_rgb_bgr.empty() ? cv::Mat(H, W, CV_8UC3, cv::Scalar(25, 25, 25)) : iter0_rgb_bgr.clone();
+    DrawPanelTitle(p2, "2. Iter-0 Direct Render RGB (No Training)", "Tightly-coupled NDT-Anchored Init");
+
+    // Panel 3: Iter-0 Render Depth
+    cv::Mat p3 = iter0_depth.empty() ? cv::Mat(H, W, CV_8UC3, cv::Scalar(25, 25, 25))
+                                     : ColorizeDepth(iter0_depth, static_cast<float>(max_vis_depth));
+    DrawPanelTitle(p3, "3. Iter-0 Direct Render Depth (No Training)",
+                   "Range: 0-" + std::to_string(static_cast<int>(max_vis_depth)) + "m");
+
+    cv::Mat grid;
+    cv::hconcat(std::vector<cv::Mat>{p1, p2, p3}, grid);
+    cv::imwrite(out_path, grid);
+}
+
+}  // namespace lightning::gs3d

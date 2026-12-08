@@ -196,7 +196,18 @@ void ESKF::Update(ESKF::ObsType obs, const double& R) {
         Vec6d HTr = custom_obs_model_.HTr_;
         Mat6d HTH_sym = 0.5 * (HTH + HTH.transpose());
 
-        Eigen::SelfAdjointEigenSolver<Mat6d> eigen_solver(HTH_sym);
+        // Normalize translation (unitless) and rotation (m^2) blocks to the same scale before
+        // eigendecomposition so long-range points do not falsely mask translation observability.
+        const double tr_t = std::max(1e-12, HTH_sym.block<3, 3>(0, 0).trace());
+        const double tr_r = std::max(1e-12, HTH_sym.block<3, 3>(3, 3).trace());
+        const double rot_scale = std::sqrt(tr_t / tr_r);
+        Vec6d scale_vec;
+        scale_vec << 1.0, 1.0, 1.0, rot_scale, rot_scale, rot_scale;
+        const Mat6d D = scale_vec.asDiagonal();
+        const Mat6d D_inv = scale_vec.cwiseInverse().asDiagonal();
+        const Mat6d HTH_norm = D * HTH_sym * D;
+
+        Eigen::SelfAdjointEigenSolver<Mat6d> eigen_solver(HTH_norm);
         if (eigen_solver.info() != Eigen::Success) {
             LOG(WARNING) << "Failed to decompose ESKF observation information matrix.";
             continue;
@@ -206,8 +217,6 @@ void ESKF::Update(ESKF::ObsType obs, const double& R) {
         const Mat6d eigen_vectors = eigen_solver.eigenvectors();
         const double max_eigen_value = std::max(1e-12, eigen_values.maxCoeff());
         const double degeneracy_threshold = max_eigen_value * options_.degeneracy_threshold_ratio_;
-
-        // LOG(INFO) << "eigen values of HTH: " << eigen_values.transpose();
 
         Vec6d observable_mask = Vec6d::Zero();
         int nullity = 0;
@@ -220,8 +229,8 @@ void ESKF::Update(ESKF::ObsType obs, const double& R) {
         }
 
         const Mat6d observable_projector = eigen_vectors * observable_mask.asDiagonal() * eigen_vectors.transpose();
-        const Mat6d HTH_eff = observable_projector * HTH_sym * observable_projector;
-        const Vec6d HTr_eff = observable_projector * HTr;
+        const Mat6d HTH_eff = D_inv * (observable_projector * HTH_norm * observable_projector) * D_inv;
+        const Vec6d HTr_eff = D_inv * (observable_projector * (D * HTr));
 
         CovType P_temp = (P_ / R).inverse();  // P阵上面已经更新
 

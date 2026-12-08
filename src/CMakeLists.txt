@@ -66,6 +66,10 @@ add_dependencies(${PROJECT_NAME}.libs
 include_directories(${PROJECT_SOURCE_DIR}/src/core/miao)
 add_subdirectory(core/miao)
 
+if(ENABLE_3DGS)
+    add_subdirectory(core/gs3d)
+endif()
+
 target_link_libraries(${PROJECT_NAME}.libs
         ${third_party_libs}
         ${PCL_LIBRARIES}
@@ -74,6 +78,10 @@ target_link_libraries(${PROJECT_NAME}.libs
         livox_interfaces2__rosidl_typesupport_cpp
         ${PROJECT_NAME}__rosidl_typesupport_cpp
 )
+
+if(ENABLE_3DGS)
+    target_link_libraries(${PROJECT_NAME}.libs ${PROJECT_NAME}.gs3d)
+endif()
 
 install(TARGETS ${PROJECT_NAME}.libs miao.core miao.utils
         DESTINATION lib)

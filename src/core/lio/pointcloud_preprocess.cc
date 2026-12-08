@@ -108,7 +108,7 @@ void PointCloudPreprocess::Oust64Handler(const sensor_msgs::msg::PointCloud2::Sh
         double range = pl_orig.points[i].x * pl_orig.points[i].x + pl_orig.points[i].y * pl_orig.points[i].y +
                        pl_orig.points[i].z * pl_orig.points[i].z;
 
-        if (range < (blind_ * blind_)) {
+        if (!std::isfinite(range) || range < (blind_ * blind_)) {
             continue;
         }
 
@@ -153,7 +153,7 @@ void PointCloudPreprocess::RoboSenseHandler(const sensor_msgs::msg::PointCloud2:
         double range = pl_orig.points[i].x * pl_orig.points[i].x + pl_orig.points[i].y * pl_orig.points[i].y +
                        pl_orig.points[i].z * pl_orig.points[i].z;
 
-        if (range < (blind_ * blind_)) {
+        if (!std::isfinite(range) || range < (blind_ * blind_)) {
             continue;
         }
 

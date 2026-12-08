@@ -9,6 +9,10 @@
 #include "core/maps/tiled_map.h"
 #include "ui/pangolin_window.h"
 #include "wrapper/ros_utils.h"
+#ifdef LIGHTNING_ENABLE_3DGS
+#include "core/gs3d/gs_mapping.h"
+#include "core/gs3d/lidar_cam_sync.h"
+#endif
 
 #include <yaml-cpp/yaml.h>
 #include <filesystem>
@@ -34,6 +38,9 @@ bool SlamSystem::Init(const std::string& yaml_path) {
     options_.with_2dvisualization_ = yaml["system"]["with_2dui"].as<bool>();
     options_.with_gridmap_ = yaml["system"]["with_g2p5"].as<bool>();
     options_.step_on_kf_ = yaml["system"]["step_on_kf"].as<bool>();
+    if (yaml["system"]["with_3dgs"]) {
+        options_.with_3dgs_ = yaml["system"]["with_3dgs"].as<bool>();
+    }
 
     if (options_.with_loop_closing_) {
         LOG(INFO) << "slam with loop closing";
@@ -58,11 +65,6 @@ bool SlamSystem::Init(const std::string& yaml_path) {
         g2p5_ = std::make_shared<g2p5::G2P5>(opt);
         g2p5_->Init(yaml_path);
 
-        if (options_.with_loop_closing_) {
-            /// 当发生回环时，触发一次重绘
-            lc_->SetLoopClosedCB([this]() { g2p5_->RedrawGlobalMap(); });
-        }
-
         if (options_.with_2dvisualization_) {
             g2p5_->SetMapUpdateCallback([this](g2p5::G2P5MapPtr map) {
                 cv::Mat image = map->ToCV();
@@ -78,6 +80,42 @@ bool SlamSystem::Init(const std::string& yaml_path) {
         }
     }
 
+#ifdef LIGHTNING_ENABLE_3DGS
+    if (options_.with_3dgs_) {
+        LOG(INFO) << "slam with 3DGS mapping";
+        lidar_cam_sync_ = std::make_shared<gs3d::LidarCamSync>();
+        if (!lidar_cam_sync_->Init(yaml_path)) {
+            LOG(ERROR) << "failed to init LidarCamSync";
+            return false;
+        }
+        gs3d::GSMapping::Options gs_opt;
+        gs_opt.online_mode_ = options_.online_mode_;
+        gs3d_ = std::make_shared<gs3d::GSMapping>(gs_opt);
+        if (!gs3d_->Init(yaml_path)) {
+            LOG(ERROR) << "failed to init GSMapping";
+            return false;
+        }
+    }
+#else
+    if (options_.with_3dgs_) {
+        LOG(WARNING) << "with_3dgs is true in config, but lightning was compiled with ENABLE_3DGS=OFF";
+        options_.with_3dgs_ = false;
+    }
+#endif
+
+    if (options_.with_loop_closing_) {
+        lc_->SetLoopClosedCB([this]() {
+            if (g2p5_) {
+                g2p5_->RedrawGlobalMap();
+            }
+#ifdef LIGHTNING_ENABLE_3DGS
+            if (gs3d_ && lio_) {
+                gs3d_->OnLoopClosed(lio_->GetAllKeyframes());
+            }
+#endif
+        });
+    }
+
     if (options_.online_mode_) {
         LOG(INFO) << "online mode, creating ros2 node ... ";
 
@@ -87,6 +125,12 @@ bool SlamSystem::Init(const std::string& yaml_path) {
         imu_topic_ = yaml["common"]["imu_topic"].as<std::string>();
         cloud_topic_ = yaml["common"]["lidar_topic"].as<std::string>();
         livox_topic_ = yaml["common"]["livox_lidar_topic"].as<std::string>();
+        if (yaml["common"]["image_topic"]) {
+            image_topic_ = yaml["common"]["image_topic"].as<std::string>();
+        }
+        if (yaml["common"]["image_compressed"]) {
+            image_compressed_ = yaml["common"]["image_compressed"].as<bool>();
+        }
 
         rclcpp::QoS qos(10);
         // qos.best_effort();
@@ -113,6 +157,35 @@ bool SlamSystem::Init(const std::string& yaml_path) {
                 Timer::Evaluate([&]() { ProcessLidar(cloud); }, "Proc Lidar", true);
             });
 
+        if (options_.with_3dgs_ && !image_topic_.empty()) {
+            if (!image_compressed_) {
+                image_sub_ = node_->create_subscription<sensor_msgs::msg::Image>(
+                    image_topic_, qos, [this](sensor_msgs::msg::Image::SharedPtr msg) {
+                        cv::Mat img_bgr;
+                        if (msg->encoding == "bgr8") {
+                            img_bgr = cv::Mat(msg->height, msg->width, CV_8UC3, msg->data.data(), msg->step).clone();
+                        } else if (msg->encoding == "rgb8") {
+                            cv::Mat rgb(msg->height, msg->width, CV_8UC3, msg->data.data(), msg->step);
+                            cv::cvtColor(rgb, img_bgr, cv::COLOR_RGB2BGR);
+                        } else if (msg->encoding == "mono8") {
+                            cv::Mat gray(msg->height, msg->width, CV_8UC1, msg->data.data(), msg->step);
+                            cv::cvtColor(gray, img_bgr, cv::COLOR_GRAY2BGR);
+                        } else {
+                            return;
+                        }
+                        ProcessImage(std::make_shared<ImageFrame>(ToSec(msg->header.stamp), img_bgr));
+                    });
+            } else {
+                comp_image_sub_ = node_->create_subscription<sensor_msgs::msg::CompressedImage>(
+                    image_topic_, qos, [this](sensor_msgs::msg::CompressedImage::SharedPtr msg) {
+                        cv::Mat img_bgr = cv::imdecode(msg->data, cv::IMREAD_COLOR);
+                        if (!img_bgr.empty()) {
+                            ProcessImage(std::make_shared<ImageFrame>(ToSec(msg->header.stamp), img_bgr));
+                        }
+                    });
+            }
+        }
+
         savemap_service_ = node_->create_service<SaveMapService>(
             "lightning/save_map", [this](const SaveMapService::Request::SharedPtr& req,
                                          SaveMapService::Response::SharedPtr res) { SaveMap(req, res); });
@@ -124,6 +197,11 @@ bool SlamSystem::Init(const std::string& yaml_path) {
 }
 
 SlamSystem::~SlamSystem() {
+#ifdef LIGHTNING_ENABLE_3DGS
+    if (gs3d_) {
+        gs3d_->Quit();
+    }
+#endif
     if (ui_) {
         ui_->Quit();
     }
@@ -228,7 +306,42 @@ void SlamSystem::SaveMap(const std::string& path) {
         }
     }
 
+#ifdef LIGHTNING_ENABLE_3DGS
+    if (options_.with_3dgs_ && gs3d_) {
+        if (gs3d_->IsOfflineNDTMode()) {
+            // 离线模式：使用建图与回环收敛后的 5cm 高分辨率全局点云 + 全部关键帧位姿构建 0.5m NDT 紧耦合 3DGS
+            auto global_map_gs = lio_->GetGlobalMap(!options_.with_loop_closing_, true, 0.05f);
+            gs3d_->BuildOfflineFromNDT(global_map_gs, lio_->GetAllKeyframes(), save_path + "/gs3d");
+        } else {
+            gs3d_->SaveMap(save_path + "/gs3d");
+        }
+    }
+#endif
+
     LOG(INFO) << "map saved";
+}
+
+void SlamSystem::DispatchSyncedGSFrames() {
+#ifdef LIGHTNING_ENABLE_3DGS
+    if (!options_.with_3dgs_ || !lidar_cam_sync_ || !gs3d_) return;
+    std::vector<GSFrame::Ptr> synced_frames;
+    lidar_cam_sync_->PopSyncedFrames(synced_frames);
+    for (const auto& f : synced_frames) {
+        gs3d_->PushFrame(f);
+    }
+#endif
+}
+
+void SlamSystem::ProcessImage(const ImageFrame::Ptr& img) {
+    if (running_ == false) {
+        return;
+    }
+#ifdef LIGHTNING_ENABLE_3DGS
+    if (options_.with_3dgs_ && lidar_cam_sync_) {
+        lidar_cam_sync_->AddImage(img);
+        DispatchSyncedGSFrames();
+    }
+#endif
 }
 
 void SlamSystem::ProcessIMU(const lightning::IMUPtr& imu) {
@@ -244,7 +357,28 @@ void SlamSystem::ProcessLidar(const sensor_msgs::msg::PointCloud2::SharedPtr& cl
     }
 
     lio_->ProcessPointCloud2(cloud);
-    lio_->Run();
+    bool lio_ok = lio_->Run();
+
+#ifdef LIGHTNING_ENABLE_3DGS
+    if (lio_ok && options_.with_3dgs_ && lidar_cam_sync_) {
+        auto state = lio_->GetState();
+        auto scan = lio_->GetScanUndist();
+        auto anchor_kf = lio_->GetKeyframe();
+        if (scan && !scan->empty() && state.timestamp_ > 0) {
+            SE3 T_loop_corr;
+            if (anchor_kf) {
+                // 保持与当前回环优化后的全局坐标系一致
+                T_loop_corr = anchor_kf->GetOptPose() * anchor_kf->GetLIOPose().inverse();
+            }
+            for (const auto& [tk, T_k] : lio_->GetScanIMUPoses()) {
+                lidar_cam_sync_->AddPose(tk, T_loop_corr * T_k);
+            }
+            SE3 T_w_imu = T_loop_corr * state.GetPose();
+            lidar_cam_sync_->AddScan(state.timestamp_, scan, T_w_imu, lio_->GetLidarToIMU(), anchor_kf);
+            DispatchSyncedGSFrames();
+        }
+    }
+#endif
 
     auto kf = lio_->GetKeyframe();
     if (kf != cur_kf_) {
@@ -276,7 +410,28 @@ void SlamSystem::ProcessLidar(const livox_ros_driver2::msg::CustomMsg::SharedPtr
     }
 
     lio_->ProcessPointCloud2(cloud);
-    lio_->Run();
+    bool lio_ok = lio_->Run();
+
+#ifdef LIGHTNING_ENABLE_3DGS
+    if (lio_ok && options_.with_3dgs_ && lidar_cam_sync_) {
+        auto state = lio_->GetState();
+        auto scan = lio_->GetScanUndist();
+        auto anchor_kf = lio_->GetKeyframe();
+        if (scan && !scan->empty() && state.timestamp_ > 0) {
+            SE3 T_loop_corr;
+            if (anchor_kf) {
+                // 保持与当前回环优化后的全局坐标系一致
+                T_loop_corr = anchor_kf->GetOptPose() * anchor_kf->GetLIOPose().inverse();
+            }
+            for (const auto& [tk, T_k] : lio_->GetScanIMUPoses()) {
+                lidar_cam_sync_->AddPose(tk, T_loop_corr * T_k);
+            }
+            SE3 T_w_imu = T_loop_corr * state.GetPose();
+            lidar_cam_sync_->AddScan(state.timestamp_, scan, T_w_imu, lio_->GetLidarToIMU(), anchor_kf);
+            DispatchSyncedGSFrames();
+        }
+    }
+#endif
 
     auto kf = lio_->GetKeyframe();
     if (kf != cur_kf_) {

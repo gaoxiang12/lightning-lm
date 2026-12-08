@@ -42,6 +42,8 @@ class ImuProcess {
     void SetUseIMUFilter(bool b) { use_imu_filter_ = b; }
 
     double GetMeanAccNorm() const { return mean_acc_.norm(); }
+    double GetAccScaleFactor() const { return acc_scale_factor_; }
+    const std::vector<Pose6D> &GetIMUPoses() const { return imu_pose_; }
 
     Eigen::Matrix<double, 12, 12> Q_;
     Vec3d cov_acc_;

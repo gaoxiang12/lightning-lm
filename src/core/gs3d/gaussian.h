@@ -1,0 +1,215 @@
+//
+// Adapted from Gaussian-LIC for Lightning-LM ROS2 3DGS integration
+//
+
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <torch/torch.h>
+
+#include <opencv2/core.hpp>
+#include <opencv2/opencv.hpp>
+
+#include "common/eigen_types.h"
+#include "common/image_frame.h"
+#include "core/gs3d/camera.h"
+#include "core/gs3d/depth_completer.h"
+#include "core/gs3d/eigen_utils.h"
+#include "core/gs3d/general_utils.h"
+#include "core/gs3d/gs_params.h"
+#include "core/gs3d/ndt_anchor.h"
+#include "core/gs3d/optim_utils.h"
+#include "core/gs3d/rasterizer/renderer.h"
+#include "core/gs3d/simple-knn/spatial.h"
+#include "core/gs3d/tinyply.h"
+
+const double C0 = 0.28209479177387814;
+inline double RGB2SH(double color) { return (color - 0.5) / C0; }
+inline torch::Tensor RGB2SH(torch::Tensor& rgb) { return (rgb - 0.5f) / C0; }
+
+class Dataset {
+   public:
+    explicit Dataset(const lightning::gs3d::GSParams& prm)
+        : fx_(prm.fx),
+          fy_(prm.fy),
+          cx_(prm.cx),
+          cy_(prm.cy),
+          select_every_k_frame_(prm.select_every_k_frame),
+          depth_completion_(prm.depth_completion),
+          patch_size_(prm.patch_size),
+          max_depth_(prm.max_depth),
+          all_frame_num_(0),
+          is_keyframe_current_(false) {
+        if (depth_completion_ && !prm.engine_path.empty()) {
+            depth_completer_ = std::make_unique<DepthCompleter>(prm.engine_path, prm.width, prm.height);
+        } else {
+            depth_completion_ = false;
+        }
+    }
+
+    void addFrame(const lightning::GSFrame::Ptr& cur_frame);
+
+   public:
+    double fx_ = 0;
+    double fy_ = 0;
+    double cx_ = 0;
+    double cy_ = 0;
+
+    int select_every_k_frame_;
+    bool depth_completion_;
+    int patch_size_;
+    double max_depth_;
+
+    int all_frame_num_;
+    bool is_keyframe_current_;
+
+    Eigen::aligned_vector<Eigen::Matrix3d> R_wc_;
+    Eigen::aligned_vector<Eigen::Vector3d> t_wc_;
+
+    Eigen::aligned_vector<Eigen::Vector3d> pointcloud_;
+    Eigen::aligned_vector<Eigen::Vector3d> pointcolor_;
+    std::vector<float> pointdepth_;
+    std::vector<unsigned long> point_anchor_kf_;
+
+    std::vector<std::shared_ptr<Camera>> train_cameras_;
+    std::vector<std::shared_ptr<Camera>> test_cameras_;
+
+    std::unique_ptr<DepthCompleter> depth_completer_;
+};
+
+#define GAUSSIAN_MODEL_TENSORS_TO_VEC                        \
+    this->Tensor_vec_xyz_ = {this->xyz_};                    \
+    this->Tensor_vec_feature_dc_ = {this->features_dc_};     \
+    this->Tensor_vec_feature_rest_ = {this->features_rest_}; \
+    this->Tensor_vec_opacity_ = {this->opacity_};            \
+    this->Tensor_vec_scaling_ = {this->scaling_};            \
+    this->Tensor_vec_rotation_ = {this->rotation_};          \
+    this->Tensor_vec_exposure_ = {this->exposure_};
+
+#define GAUSSIAN_MODEL_INIT_TENSORS(device_type)                                        \
+    this->xyz_ = torch::empty(0, torch::TensorOptions().device(device_type));           \
+    this->features_dc_ = torch::empty(0, torch::TensorOptions().device(device_type));   \
+    this->features_rest_ = torch::empty(0, torch::TensorOptions().device(device_type)); \
+    this->scaling_ = torch::empty(0, torch::TensorOptions().device(device_type));       \
+    this->rotation_ = torch::empty(0, torch::TensorOptions().device(device_type));      \
+    this->opacity_ = torch::empty(0, torch::TensorOptions().device(device_type));       \
+    this->exposure_ = torch::empty(0, torch::TensorOptions().device(device_type));      \
+    GAUSSIAN_MODEL_TENSORS_TO_VEC
+
+class GaussianModel {
+   public:
+    explicit GaussianModel(const lightning::gs3d::GSParams& prm);
+
+    torch::Tensor getScaling();
+    torch::Tensor getRotation();
+    torch::Tensor getXYZ();
+    torch::Tensor getFeaturesDc();
+    torch::Tensor getFeaturesRest();
+    torch::Tensor getOpacity();
+    torch::Tensor getCovariance(int scaling_modifier);
+    torch::Tensor getExposure();
+
+    void initialize(const std::shared_ptr<Dataset>& dataset);
+    void initializeFromNDT(const lightning::gs3d::NDTAnchorMap& ndt_map,
+                           const std::vector<lightning::gs3d::InitialSubGaussian>& init_gs);
+    void saveMap(const std::string& result_path);
+    void trainingSetup();
+
+    void densificationPostfix(torch::Tensor& new_xyz, torch::Tensor& new_features_dc,
+                              torch::Tensor& new_features_rest, torch::Tensor& new_opacities,
+                              torch::Tensor& new_scaling, torch::Tensor& new_rotation,
+                              const std::vector<unsigned long>& new_anchor_kfs);
+
+    /// 紧耦合 NDT-Anchored 受限增密（切平面内各向异性分裂继承 parent_ndt_idx_、渐进配额）与低不透明度裁剪
+    void densifyAndPruneNDT(const torch::Tensor& avg_grad, float grad_thresh, int64_t max_gaussians,
+                             float min_opacity, int64_t max_add_per_round = 38000);
+
+    /// 回环更新：根据每个关键帧的刚体修正量 ΔT = T_opt * T_prev^{-1} 刚体变换锚定高斯球
+    void applyLoopClosureRigidTransform(const std::unordered_map<unsigned long, lightning::SE3>& kf_deltas);
+
+   public:
+    int sh_degree_;
+    bool white_background_;
+    bool random_background_;
+    bool convert_SHs_python_;
+    bool compute_cov3D_python_;
+    double lambda_erank_;
+    double scaling_scale_;
+
+    int max_iters_;
+    double position_lr_;
+    double feature_lr_;
+    double opacity_lr_;
+    double scaling_lr_;
+    double rotation_lr_;
+    double lambda_dssim_;
+    bool optimize_depth_;
+    double lambda_depth_;
+    bool iteration_decay_;
+
+    bool apply_exposure_;
+    double exposure_lr_;
+    int skybox_points_num_;
+    int skybox_radius_;
+
+    int offline_max_gaussians_ = 650000;
+    bool refine_extrinsic_ = true;
+    bool refine_cam_poses_ = true;
+    double extrinsic_lr_ = 0.0005;
+    double cam_pose_lr_ = 0.00025;
+
+    torch::Tensor xyz_;
+    torch::Tensor features_dc_;
+    torch::Tensor features_rest_;
+    torch::Tensor scaling_;
+    torch::Tensor rotation_;
+    torch::Tensor opacity_;
+    torch::Tensor exposure_;
+
+    // 紧耦合 NDT-Anchored 静态锚点表与父索引（ndt_anchored_mode_ == true 时启用）
+    bool ndt_anchored_mode_ = false;
+    torch::Tensor anchor_mu_;       // [K, 3] 世界系 NDT 均值
+    torch::Tensor anchor_R_;        // [K, 3, 3] 局部到世界旋转矩阵
+    torch::Tensor anchor_q_;        // [K, 4] 局部到世界四元数 (w, x, y, z)
+    torch::Tensor anchor_bound_;    // [K, 3] 局部三轴偏移限幅 (Planar: [ext_uv, ext_uv, delta_k])
+    torch::Tensor anchor_type_;     // [K] int8 (0=Planar, 1=Linear, 2=Volumetric)
+    torch::Tensor parent_ndt_idx_;  // [N] int64 (-1=Free, >=0=Anchored)
+
+    std::vector<unsigned long> parent_kf_ids_;
+
+    std::vector<torch::Tensor> Tensor_vec_xyz_, Tensor_vec_feature_dc_, Tensor_vec_feature_rest_, Tensor_vec_opacity_,
+        Tensor_vec_scaling_, Tensor_vec_rotation_, Tensor_vec_exposure_;
+
+    std::shared_ptr<torch::optim::Adam> optimizer_;
+    std::shared_ptr<SparseGaussianAdam> sparse_optimizer_;
+    std::shared_ptr<torch::optim::Adam> exposure_optimizer_;
+
+    bool is_init_;
+    torch::Tensor bg_;
+
+    std::chrono::steady_clock::time_point t_start_;
+    std::chrono::steady_clock::time_point t_end_;
+    double t_forward_;
+    double t_backward_;
+    double t_step_;
+    double t_optlist_;
+    double t_tocuda_;
+};
+
+void extend(const std::shared_ptr<Dataset>& dataset, std::shared_ptr<GaussianModel>& pc);
+double optimize(const std::shared_ptr<Dataset>& dataset, std::shared_ptr<GaussianModel>& pc);
+void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr<GaussianModel>& pc, int total_iters);
+void evaluateVisualQuality(const std::shared_ptr<Dataset>& dataset, std::shared_ptr<GaussianModel>& pc,
+                           const std::string& result_path, const std::string& lpips_path,
+                           bool save_render_images = true);
+

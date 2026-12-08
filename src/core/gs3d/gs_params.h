@@ -1,0 +1,162 @@
+//
+// Created for Lightning-LM 3DGS integration
+//
+
+#ifndef LIGHTNING_GS3D_PARAMS_H
+#define LIGHTNING_GS3D_PARAMS_H
+
+#include <string>
+#include <yaml-cpp/yaml.h>
+
+namespace lightning::gs3d {
+
+struct GSParams {
+    // Camera intrinsics
+    int width = 640;
+    int height = 512;
+    double fx = 646.78472;
+    double fy = 646.65775;
+    double cx = 313.456795;
+    double cy = 261.399612;
+
+    // Frame selection & depth completion
+    int select_every_k_frame = 5;
+    bool depth_completion = true;
+    int patch_size = 10;
+    double max_depth = 20.0;
+    std::string engine_path = "";
+    std::string promptda_engine_path = "";
+    std::string lpips_path = "";
+    bool evaluate_on_save = true;
+    bool save_render_images = true;
+
+    // Gaussian model & rendering
+    int sh_degree = 3;
+    bool white_background = false;
+    bool random_background = false;
+    bool convert_SHs_python = false;
+    bool compute_cov3D_python = false;
+    float lambda_erank = 0.0f;
+    double scaling_scale = 1.0;
+
+    // Optimization
+    int max_iters = 100;
+    double position_lr = 0.00016;
+    double feature_lr = 0.0050;
+    double opacity_lr = 0.05;
+    double scaling_lr = 0.005;
+    double rotation_lr = 0.001;
+    double lambda_dssim = 0.2;
+    bool optimize_depth = true;
+    double lambda_depth = 0.005;
+    bool iteration_decay = false;
+
+    bool apply_exposure = false;
+    double exposure_lr = 0.001;
+    int skybox_points_num = 0;
+    int skybox_radius = 1000;
+
+    // Offline NDT-Anchored 3DGS parameters
+    bool offline_ndt_mode = true;
+    bool stage1_only = false;
+    bool save_stage1_vis = true;
+    int stage1_vis_num_frames = 8;
+    double ndt_voxel_size = 0.5;
+    double ndt_max_normal_bound = 0.04;
+    double ndt_occ_depth_tol = 0.20;
+    double ndt_max_depth = 60.0;
+    int ndt_planar_coarse_stride = 8;
+    int ndt_planar_fine_stride = 3;
+    float ndt_grad_threshold = 22.0f;
+    int ndt_max_gs_per_planar = 64;
+    int ndt_max_pts_per_volumetric = 24;
+    bool ndt_add_completion_free_gs = true;
+    double ndt_completion_max_depth = 35.0;
+    int offline_total_iters = 5000;
+    double offline_global_map_res = 0.05;
+    int offline_max_gaussians = 0;  // <= 0: unlimited (no hard ceiling; governed naturally by ADC gradient & pruning)
+    bool refine_extrinsic = true;
+    bool refine_cam_poses = true;
+    double extrinsic_lr = 0.0005;
+    double cam_pose_lr = 0.00025;
+
+    bool LoadFromYaml(const YAML::Node& root) {
+        if (!root["gs3d"]) {
+            return false;
+        }
+        const auto& gs = root["gs3d"];
+        if (gs["camera"]) {
+            const auto& cam = gs["camera"];
+            if (cam["width"]) width = cam["width"].as<int>();
+            if (cam["height"]) height = cam["height"].as<int>();
+            if (cam["fx"]) fx = cam["fx"].as<double>();
+            if (cam["fy"]) fy = cam["fy"].as<double>();
+            if (cam["cx"]) cx = cam["cx"].as<double>();
+            if (cam["cy"]) cy = cam["cy"].as<double>();
+        }
+
+        if (gs["select_every_k_frame"]) select_every_k_frame = gs["select_every_k_frame"].as<int>();
+        if (gs["depth_completion"]) depth_completion = gs["depth_completion"].as<bool>();
+        if (gs["patch_size"]) patch_size = gs["patch_size"].as<int>();
+        if (gs["max_depth"]) max_depth = gs["max_depth"].as<double>();
+        if (gs["engine_path"]) engine_path = gs["engine_path"].as<std::string>();
+        if (gs["promptda_engine_path"]) promptda_engine_path = gs["promptda_engine_path"].as<std::string>();
+        if (gs["lpips_path"]) lpips_path = gs["lpips_path"].as<std::string>();
+        if (gs["evaluate_on_save"]) evaluate_on_save = gs["evaluate_on_save"].as<bool>();
+        if (gs["save_render_images"]) save_render_images = gs["save_render_images"].as<bool>();
+
+        if (gs["sh_degree"]) sh_degree = gs["sh_degree"].as<int>();
+        if (gs["white_background"]) white_background = gs["white_background"].as<bool>();
+        if (gs["random_background"]) random_background = gs["random_background"].as<bool>();
+        if (gs["convert_SHs_python"]) convert_SHs_python = gs["convert_SHs_python"].as<bool>();
+        if (gs["compute_cov3D_python"]) compute_cov3D_python = gs["compute_cov3D_python"].as<bool>();
+        if (gs["lambda_erank"]) lambda_erank = gs["lambda_erank"].as<float>();
+        if (gs["scaling_scale"]) scaling_scale = gs["scaling_scale"].as<double>();
+
+        if (gs["max_iters"]) max_iters = gs["max_iters"].as<int>();
+        if (gs["position_lr"]) position_lr = gs["position_lr"].as<double>();
+        if (gs["feature_lr"]) feature_lr = gs["feature_lr"].as<double>();
+        if (gs["opacity_lr"]) opacity_lr = gs["opacity_lr"].as<double>();
+        if (gs["scaling_lr"]) scaling_lr = gs["scaling_lr"].as<double>();
+        if (gs["rotation_lr"]) rotation_lr = gs["rotation_lr"].as<double>();
+        if (gs["lambda_dssim"]) lambda_dssim = gs["lambda_dssim"].as<double>();
+        if (gs["optimize_depth"]) optimize_depth = gs["optimize_depth"].as<bool>();
+        if (gs["lambda_depth"]) lambda_depth = gs["lambda_depth"].as<double>();
+        if (gs["iteration_decay"]) iteration_decay = gs["iteration_decay"].as<bool>();
+
+        if (gs["apply_exposure"]) apply_exposure = gs["apply_exposure"].as<bool>();
+        if (gs["exposure_lr"]) exposure_lr = gs["exposure_lr"].as<double>();
+        if (gs["skybox_points_num"]) skybox_points_num = gs["skybox_points_num"].as<int>();
+        if (gs["skybox_radius"]) skybox_radius = gs["skybox_radius"].as<int>();
+
+        if (gs["offline_ndt_mode"]) offline_ndt_mode = gs["offline_ndt_mode"].as<bool>();
+        if (gs["stage1_only"]) stage1_only = gs["stage1_only"].as<bool>();
+        if (gs["save_stage1_vis"]) save_stage1_vis = gs["save_stage1_vis"].as<bool>();
+        if (gs["stage1_vis_num_frames"]) stage1_vis_num_frames = gs["stage1_vis_num_frames"].as<int>();
+        if (gs["ndt_voxel_size"]) ndt_voxel_size = gs["ndt_voxel_size"].as<double>();
+        if (gs["ndt_max_normal_bound"]) ndt_max_normal_bound = gs["ndt_max_normal_bound"].as<double>();
+        if (gs["ndt_occ_depth_tol"]) ndt_occ_depth_tol = gs["ndt_occ_depth_tol"].as<double>();
+        if (gs["ndt_max_depth"]) ndt_max_depth = gs["ndt_max_depth"].as<double>();
+        if (gs["ndt_planar_coarse_stride"]) ndt_planar_coarse_stride = gs["ndt_planar_coarse_stride"].as<int>();
+        if (gs["ndt_planar_fine_stride"]) ndt_planar_fine_stride = gs["ndt_planar_fine_stride"].as<int>();
+        if (gs["ndt_grad_threshold"]) ndt_grad_threshold = gs["ndt_grad_threshold"].as<float>();
+        if (gs["ndt_max_gs_per_planar"]) ndt_max_gs_per_planar = gs["ndt_max_gs_per_planar"].as<int>();
+        if (gs["ndt_max_pts_per_volumetric"]) ndt_max_pts_per_volumetric = gs["ndt_max_pts_per_volumetric"].as<int>();
+        if (gs["ndt_add_completion_free_gs"]) ndt_add_completion_free_gs = gs["ndt_add_completion_free_gs"].as<bool>();
+        if (gs["ndt_completion_max_depth"]) ndt_completion_max_depth = gs["ndt_completion_max_depth"].as<double>();
+        if (gs["offline_total_iters"]) offline_total_iters = gs["offline_total_iters"].as<int>();
+        if (gs["offline_global_map_res"]) offline_global_map_res = gs["offline_global_map_res"].as<double>();
+        if (gs["offline_max_gaussians"]) offline_max_gaussians = gs["offline_max_gaussians"].as<int>();
+        if (gs["refine_extrinsic"]) refine_extrinsic = gs["refine_extrinsic"].as<bool>();
+        if (gs["refine_cam_poses"]) refine_cam_poses = gs["refine_cam_poses"].as<bool>();
+        if (gs["extrinsic_lr"]) extrinsic_lr = gs["extrinsic_lr"].as<double>();
+        if (gs["cam_pose_lr"]) cam_pose_lr = gs["cam_pose_lr"].as<double>();
+
+        return true;
+    }
+};
+
+}  // namespace lightning::gs3d
+
+#endif  // LIGHTNING_GS3D_PARAMS_H
+

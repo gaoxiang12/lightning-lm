@@ -101,6 +101,8 @@ class LaserMapping {
     }
 
     CloudPtr GetScanUndist() const { return scan_undistort_; }
+    SE3 GetLidarToIMU() const { return SE3(offset_R_lidar_fixed_, offset_t_lidar_fixed_); }
+    const std::vector<std::pair<double, SE3>> &GetScanIMUPoses() const { return scan_imu_poses_; }
     CloudPtr GetProjCloud();
 
     /// 获取最新的点云
@@ -219,6 +221,7 @@ class LaserMapping {
     ESKF kf_imu_;  // imu 最新时刻的eskf状态
 
     NavState state_point_;  // ekf current state
+    std::vector<std::pair<double, SE3>> scan_imu_poses_;  // endpoint-pinned 200Hz LIO-corrected poses across current scan
 
     bool use_aa_ = false;  // use anderson acceleration?
 

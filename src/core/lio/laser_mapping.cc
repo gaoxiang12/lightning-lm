@@ -150,8 +150,9 @@ void LaserMapping::ProcessIMU(const lightning::IMUPtr &imu) {
     }
 
     if (p_imu_->IsIMUInited()) {
-        /// 更新最新imu状态
-        kf_imu_.Predict(timestamp - last_timestamp_imu_, p_imu_->Q_, imu->angular_velocity, imu->linear_acceleration);
+        /// 更新最新imu状态（与 UndistortPcl 保持一致的加速度量纲缩放）
+        kf_imu_.Predict(timestamp - last_timestamp_imu_, p_imu_->Q_, imu->angular_velocity,
+                        imu->linear_acceleration * p_imu_->GetAccScaleFactor());
 
         // LOG(INFO) << "newest wrt lidar: " << timestamp - kf_.GetX().timestamp_;
 
@@ -193,6 +194,8 @@ bool LaserMapping::Run() {
 
         first_lidar_time_ = measures_.lidar_end_time_;
         state_point_.timestamp_ = lidar_end_time_;
+        scan_imu_poses_.clear();
+        scan_imu_poses_.emplace_back(lidar_end_time_, state_point_.GetPose());
         flg_first_scan_ = false;
         return true;
     }
@@ -269,6 +272,31 @@ bool LaserMapping::Run() {
     state_point_ = kf_.GetX();
     state_point_.timestamp_ = measures_.lidar_end_time_;
 
+    // Build zero-sawtooth, endpoint-pinned 200Hz LIO-corrected IMU trajectory across [lidar_begin_time_, lidar_end_time_]
+    {
+        scan_imu_poses_.clear();
+        const double t0 = measures_.lidar_begin_time_;
+        const double t1 = measures_.lidar_end_time_;
+        const double span = std::max(1e-4, t1 - t0);
+        const SE3 T_pred_end = pred_state.GetPose();
+        const SE3 T_opt_end = state_point_.GetPose();
+        const Vec3d omega_corr = (T_pred_end.so3().inverse() * T_opt_end.so3()).log();
+        const Vec3d dt_world = T_opt_end.translation() - T_pred_end.translation();
+        const auto &imu_poses = p_imu_->GetIMUPoses();
+        scan_imu_poses_.reserve(imu_poses.size() + 1);
+        for (size_t k = 1; k < imu_poses.size(); ++k) {
+            const double tk = t0 + imu_poses[k].offset_time;
+            if (tk <= t0 + 1e-6 || tk >= t1 - 1e-5) continue;
+            const double alpha = std::clamp((tk - t0) / span, 0.0, 1.0);
+            Quatd q_k(imu_poses[k].rot);
+            q_k.normalize();
+            SO3 R_corr = SO3(q_k) * SO3::exp(alpha * omega_corr);
+            Vec3d p_corr = imu_poses[k].pos + alpha * dt_world;
+            scan_imu_poses_.emplace_back(tk, SE3(R_corr, p_corr));
+        }
+        scan_imu_poses_.emplace_back(t1, T_opt_end);
+    }
+
     const double delta_translation = (pred_state.pos_ - state_point_.pos_).norm();
     const double delta_rotation_deg = (pred_state.rot_.inverse() * state_point_.rot_).log().norm() * 180.0 / M_PI;
     const double delta_velocity = (pred_state.vel_ - state_point_.vel_).norm();
@@ -311,9 +339,10 @@ bool LaserMapping::Run() {
     kf_imu_ = kf_;
     if (!measures_.imu_.empty()) {
         double t = measures_.imu_.back()->timestamp;
+        const double acc_scale = p_imu_->GetAccScaleFactor();
         for (auto &imu : imu_buffer_) {
             double dt = imu->timestamp - t;
-            kf_imu_.Predict(dt, p_imu_->Q_, imu->angular_velocity, imu->linear_acceleration);
+            kf_imu_.Predict(dt, p_imu_->Q_, imu->angular_velocity, imu->linear_acceleration * acc_scale);
             t = imu->timestamp;
         }
     }

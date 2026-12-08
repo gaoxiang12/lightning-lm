@@ -1,0 +1,182 @@
+/*
+ * Gaussian-LIC: Real-Time Photo-Realistic SLAM with Gaussian Splatting and LiDAR-Inertial-Camera Fusion
+ * Copyright (C) 2025 Xiaolei Lang
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+#include "renderer.h"
+
+namespace {
+
+// Differentiable SO(3) exponential map: omega [3] -> unit quaternion [4] (w, x, y, z)
+inline torch::Tensor expSO3ToQuat(const torch::Tensor& omega) {
+    auto theta_sq = (omega * omega).sum();
+    auto theta = torch::sqrt(theta_sq + 1e-12f);
+    auto half_theta = 0.5f * theta;
+    auto w = torch::cos(half_theta).unsqueeze(0);
+    auto scale = torch::sin(half_theta) / theta;
+    auto xyz = omega * scale;
+    return torch::cat({w, xyz}, 0);  // [4]
+}
+
+// Differentiable quaternion [4] (w,x,y,z) -> 3x3 rotation matrix
+inline torch::Tensor quatToRotMat(const torch::Tensor& q) {
+    auto w = q.select(0, 0);
+    auto x = q.select(0, 1);
+    auto y = q.select(0, 2);
+    auto z = q.select(0, 3);
+    auto one = torch::ones({}, q.options());
+    auto two = 2.0f;
+    auto r00 = one - two * (y * y + z * z);
+    auto r01 = two * (x * y - w * z);
+    auto r02 = two * (x * z + w * y);
+    auto r10 = two * (x * y + w * z);
+    auto r11 = one - two * (x * x + z * z);
+    auto r12 = two * (y * z - w * x);
+    auto r20 = two * (x * z - w * y);
+    auto r21 = two * (y * z + w * x);
+    auto r22 = one - two * (x * x + y * y);
+    return torch::stack({torch::stack({r00, r01, r02}, 0),
+                         torch::stack({r10, r11, r12}, 0),
+                         torch::stack({r20, r21, r22}, 0)},
+                        0);  // [3, 3]
+}
+
+// Broadcast Hamilton product: q_single [4] * q_batch [N, 4]
+inline torch::Tensor quatMulBroadcast(const torch::Tensor& q1, const torch::Tensor& q2) {
+    auto w1 = q1.select(0, 0), x1 = q1.select(0, 1), y1 = q1.select(0, 2), z1 = q1.select(0, 3);
+    auto w2 = q2.select(1, 0), x2 = q2.select(1, 1), y2 = q2.select(1, 2), z2 = q2.select(1, 3);
+    auto qw = w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2;
+    auto qx = w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2;
+    auto qy = w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2;
+    auto qz = w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2;
+    return torch::stack({qw, qx, qy, qz}, 1);
+}
+
+}  // namespace
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+render(const std::shared_ptr<Camera>& viewpoint_camera,
+       std::shared_ptr<GaussianModel> pc,
+       torch::Tensor& bg_color,
+       bool use_trained_exposure,
+       bool no_color,
+       float scaling_modifier,
+       const torch::Tensor& cam_delta_6d,
+       const torch::Tensor& cam_exposure_3x4)
+{
+    float tanfovx = std::tan(viewpoint_camera->FoVx_ * 0.5f);  // w / (2 * fx)
+    float tanfovy = std::tan(viewpoint_camera->FoVy_ * 0.5f);  // h / (2 * fy)
+    bool prefiltered = false;
+    bool debug = false;
+    GaussianRasterizationSettings raster_settings(
+        viewpoint_camera->image_height_,
+        viewpoint_camera->image_width_,
+        tanfovx,
+        tanfovy,
+        viewpoint_camera->limx_neg_,
+        viewpoint_camera->limx_pos_,
+        viewpoint_camera->limy_neg_,
+        viewpoint_camera->limy_pos_,
+        bg_color,
+        scaling_modifier,
+        viewpoint_camera->world_view_transform_,
+        viewpoint_camera->full_proj_transform_,
+        pc->sh_degree_,
+        viewpoint_camera->camera_center_,
+        prefiltered,
+        debug,
+        no_color,
+        pc->lambda_erank_
+    );
+    GaussianRasterizer rasterizer(raster_settings);
+
+    // Compute transformed means3D once (avoids 3x redundant NDT anchor transforms per iter)
+    auto means3D = pc->getXYZ();  // (n, 3)
+    auto screenspace_points = torch::GradMode::is_enabled()
+                                  ? torch::zeros(means3D.sizes(), means3D.options().requires_grad(true))
+                                  : torch::empty({0}, means3D.options());
+    auto means2D = screenspace_points;  // (n, 3)
+    auto opacity = pc->getOpacity();  // (n, 1) 0-1
+    auto scales = pc->getScaling();  // (n, 3) 0-inf
+    auto rotations = pc->getRotation();  // (n, 4)
+
+    // Differentiable camera-frame SE(3) pose delta: T'_cw = dT_c * T_cw  <=>  p'_w = (T_wc * dT_c * T_cw) * p_w
+    // Keeps NDT anchors 100% locked in LiDAR SLAM world frame while flowing exact SE(3) gradients into camera delta!
+    if (cam_delta_6d.defined() && cam_delta_6d.numel() == 6) {
+        auto d_omega = cam_delta_6d.index({torch::indexing::Slice(0, 3)});
+        auto d_trans = cam_delta_6d.index({torch::indexing::Slice(3, 6)});
+        auto dq_c = expSO3ToQuat(d_omega);
+        auto dR_c = quatToRotMat(dq_c);  // [3, 3]
+
+        // world_view_transform_ is transposed T_cw (row-vector convention), so T_cw = world_view_transform_.t()
+        auto T_cw = viewpoint_camera->world_view_transform_.t();  // [4, 4]
+        auto R_cw = T_cw.index({torch::indexing::Slice(0, 3), torch::indexing::Slice(0, 3)});
+        auto t_cw = T_cw.index({torch::indexing::Slice(0, 3), 3});
+        auto R_wc = R_cw.t();
+        auto t_wc = -torch::matmul(R_wc, t_cw);
+
+        // Conjugate delta into world frame: dR_w = R_wc * dR_c * R_cw, dt_w = R_wc * (dR_c * t_cw + d_trans) + t_wc
+        auto dR_w = torch::matmul(torch::matmul(R_wc, dR_c), R_cw);
+        auto dt_w = torch::matmul(R_wc, torch::matmul(dR_c, t_cw) + d_trans) + t_wc;
+        means3D = torch::matmul(means3D, dR_w.t()) + dt_w.unsqueeze(0);
+
+        // Conjugate rotation quaternion: d_omega_w = R_wc * d_omega -> dq_w
+        auto dq_w = expSO3ToQuat(torch::matmul(R_wc, d_omega));
+        rotations = quatMulBroadcast(dq_w, rotations);
+    }
+    torch::Tensor dc = pc->getFeaturesDc();  // (n, 1, 3)
+    torch::Tensor shs = pc->getFeaturesRest();  // (n, 15, 3)
+    torch::Tensor colors_precomp; 
+    torch::Tensor cov3D_precomp;
+
+    auto rasterizer_result = rasterizer.forward(
+                                    means3D,
+                                    means2D,
+                                    opacity,
+                                    dc,
+                                    shs,
+                                    colors_precomp,
+                                    scales,
+                                    rotations,
+                                    cov3D_precomp);
+    auto rendered_image = std::get<0>(rasterizer_result);
+    auto radii = std::get<1>(rasterizer_result);
+    auto rendered_depth = std::get<2>(rasterizer_result);
+    auto rendered_final_T = std::get<3>(rasterizer_result);
+
+    if (use_trained_exposure && !no_color) {
+        torch::Tensor exp_mat = (cam_exposure_3x4.defined() && cam_exposure_3x4.dim() == 2 &&
+                                 cam_exposure_3x4.size(0) == 3 && cam_exposure_3x4.size(1) == 4)
+                                    ? cam_exposure_3x4
+                                    : pc->exposure_;
+        if (exp_mat.defined() && exp_mat.dim() == 2 && exp_mat.size(0) == 3 && exp_mat.size(1) == 4) {
+            auto E_mat = exp_mat.index({torch::indexing::Slice(), torch::indexing::Slice(0, 3)});
+            auto E_bias = exp_mat.index({torch::indexing::Slice(), torch::indexing::Slice(3, 4)});
+            const int64_t H = rendered_image.size(1);
+            const int64_t W = rendered_image.size(2);
+            rendered_image = (torch::matmul(E_mat, rendered_image.reshape({3, -1})) + E_bias).reshape({3, H, W});
+        }
+    }
+
+    return std::make_tuple(
+        rendered_image,
+        rendered_depth,   
+        rendered_final_T,
+        screenspace_points, 
+        radii > 0,          
+        radii
+    );
+}

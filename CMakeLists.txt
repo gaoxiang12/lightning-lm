@@ -7,6 +7,14 @@ if (NOT CMAKE_CXX_STANDARD)
     set(CMAKE_CXX_STANDARD 17)
 endif ()
 
+option(ENABLE_3DGS "Enable 3D Gaussian Splatting mapping module (requires CUDA + LibTorch + TensorRT)" ON)
+if (ENABLE_3DGS)
+    add_definitions(-DLIGHTNING_ENABLE_3DGS)
+    message(STATUS "Lightning-LM: 3DGS mapping module ENABLED")
+else ()
+    message(STATUS "Lightning-LM: 3DGS mapping module DISABLED (CPU-only build)")
+endif ()
+
 # set to release by default
 set(CMAKE_BUILD_TYPE Release)
 
@@ -21,7 +29,7 @@ set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fPIC -g")
 
 
 if (CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    add_compile_options(-Wall -Wextra -Wpedantic)
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>")
 endif ()
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/bin)
