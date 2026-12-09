@@ -230,6 +230,8 @@ GaussianModel::GaussianModel(const lightning::gs3d::GSParams& prm) {
     refine_cam_poses_ = prm.refine_cam_poses;
     extrinsic_lr_ = prm.extrinsic_lr;
     cam_pose_lr_ = prm.cam_pose_lr;
+    planar_atlas_tv_weight_ = prm.planar_atlas_tv_weight;
+    planar_atlas_floater_reg_ = prm.planar_atlas_floater_reg;
 
     auto device_type = torch::kCUDA;
     GAUSSIAN_MODEL_INIT_TENSORS(device_type)
@@ -674,6 +676,10 @@ void GaussianModel::saveMap(const std::string& result_path) {
 
     result_file.write(outstream_binary, true);
     fb_binary.close();
+
+    if (planar_atlas_ && planar_atlas_->IsValid()) {
+        planar_atlas_->Save(result_path + "/planar_atlas");
+    }
 }
 
 void GaussianModel::trainingSetup() {
@@ -838,6 +844,27 @@ void GaussianModel::densifyAndPruneNDT(const torch::Tensor& avg_grad, float grad
         auto cur_max_tan = torch::maximum(cur_scales.select(1, 0), cur_scales.select(1, 1));
         auto eligible = (avg_grad >= grad_thresh) & (cur_max_tan > 0.002f) & (parent_ndt_idx_ != -2);
         auto cand_idx = torch::nonzero(eligible).squeeze(1);
+        if (planar_atlas_ && planar_atlas_->IsValid() && cand_idx.size(0) > 0) {
+            auto cand_wxyz = this->getXYZ().detach().index_select(0, cand_idx).to(torch::kCPU).contiguous();
+            auto cand_cpu = cand_idx.to(torch::kCPU).contiguous();
+            const float* wp = cand_wxyz.data_ptr<float>();
+            const int64_t* cp = cand_cpu.data_ptr<int64_t>();
+            std::vector<int64_t> kept_cands;
+            kept_cands.reserve(cand_idx.size(0));
+            const double suppress_thick = std::max(0.08, planar_atlas_->Options().cull_thick_m);
+            for (int64_t i = 0; i < cand_idx.size(0); ++i) {
+                Eigen::Vector3d pw(wp[3 * i + 0], wp[3 * i + 1], wp[3 * i + 2]);
+                if (!planar_atlas_->IsPointOnAtlas(pw, suppress_thick)) {
+                    kept_cands.push_back(cp[i]);
+                }
+            }
+            cand_idx = kept_cands.empty()
+                           ? torch::empty({0}, cand_idx.options())
+                           : torch::from_blob(kept_cands.data(), {static_cast<int64_t>(kept_cands.size())},
+                                              torch::kInt64)
+                                 .clone()
+                                 .to(torch::kCUDA);
+        }
         int64_t n_cand = cand_idx.size(0);
         if (n_cand > 0) {
             if (n_cand > room) {
@@ -898,6 +925,30 @@ void GaussianModel::densifyAndPruneNDT(const torch::Tensor& avg_grad, float grad
     // 2. Prune dead transparent Gaussians (protect sky dome parent_ndt_idx == -2)
     auto opac_val = torch::sigmoid(opacity_.detach()).squeeze(1);
     auto keep_mask = (opac_val >= min_opacity) | (parent_ndt_idx_ == -2);
+    if (planar_atlas_ && planar_atlas_->IsValid()) {
+        // Also prune semi-transparent floaters sitting directly on opaque atlas planes
+        auto soft_cand = torch::nonzero(keep_mask & (opac_val < 0.04f) & (parent_ndt_idx_ != -2)).squeeze(1);
+        if (soft_cand.size(0) > 0) {
+            auto sw_cpu = this->getXYZ().detach().index_select(0, soft_cand).to(torch::kCPU).contiguous();
+            auto sc_cpu = soft_cand.to(torch::kCPU).contiguous();
+            const float* wp = sw_cpu.data_ptr<float>();
+            const int64_t* ip = sc_cpu.data_ptr<int64_t>();
+            std::vector<int64_t> drop_ids;
+            const double prune_thick = std::max(0.06, planar_atlas_->Options().cull_thick_m);
+            for (int64_t i = 0; i < soft_cand.size(0); ++i) {
+                Eigen::Vector3d pw(wp[3 * i + 0], wp[3 * i + 1], wp[3 * i + 2]);
+                if (planar_atlas_->IsPointOnAtlas(pw, prune_thick)) {
+                    drop_ids.push_back(ip[i]);
+                }
+            }
+            if (!drop_ids.empty()) {
+                auto drop_t = torch::from_blob(drop_ids.data(), {static_cast<int64_t>(drop_ids.size())}, torch::kInt64)
+                                  .clone()
+                                  .to(torch::kCUDA);
+                keep_mask.index_fill_(0, drop_t, false);
+            }
+        }
+    }
     int64_t kept = keep_mask.sum().item<int64_t>();
     int64_t pruned = xyz_.size(0) - kept;
     if (pruned > 0 && kept > 1000) {
@@ -1592,6 +1643,14 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
     // 5. Main Large-Scale Optimization Loop
     // -------------------------------------------------------------------------
     const int sh_step_views = std::max(800, actual_target_views / 12);
+    std::shared_ptr<torch::optim::Adam> atlas_opt;
+    const bool has_planar_atlas = (pc->planar_atlas_ && pc->planar_atlas_->IsValid());
+    if (has_planar_atlas) {
+        atlas_opt = pc->planar_atlas_->CreateOptimizer(lr_scale);
+        LOG(INFO) << "[GS3D-NDT] Joint PlanarAtlas optimization ENABLED: " << pc->planar_atlas_->NumPlanes()
+                  << " Super-Planes (" << pc->planar_atlas_->AtlasWidth() << "x" << pc->planar_atlas_->AtlasHeight()
+                  << ", area=" << pc->planar_atlas_->TotalAreaM2() << " m^2)";
+    }
     int views_seen = 0;
     bool ema_init = false;
     double ema_loss = 0.0, ema_l1 = 0.0, ema_ssim = 0.0, ema_depth = 0.0;
@@ -1614,6 +1673,10 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
         if (ext_opt) {
             double cur_ext_lr = pc->extrinsic_lr_ * lr_scale * std::pow(0.1, t);
             ext_opt->param_groups()[0].options().set_lr(cur_ext_lr);
+        }
+        if (has_planar_atlas && atlas_opt) {
+            double atlas_lr_mult = (0.15 + 0.85 * 0.5 * (1.0 + std::cos(M_PI * t))) * lr_scale;
+            pc->planar_atlas_->UpdateOptimizerLR(atlas_opt, atlas_lr_mult);
         }
         const double cur_fp_lr = pc->cam_pose_lr_ * lr_scale * std::pow(0.1, t);
         const double cur_exp_lr = pc->exposure_lr_ * lr_scale * std::pow(0.1, t);
@@ -1727,6 +1790,13 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
                 // Multiply by batch_size before inv_bs division so total flatness weight is batch-size invariant
                 loss = loss + (kLambdaFlat * static_cast<float>(batch_size)) * (reg_elem.sum() / p_denom);
             }
+            if (b == 0 && has_planar_atlas && pc->planar_atlas_tv_weight_ > 0.0) {
+                loss = loss + static_cast<float>(pc->planar_atlas_tv_weight_ * batch_size) * pc->planar_atlas_->TvLoss();
+            }
+            if (has_planar_atlas && pc->planar_atlas_floater_reg_ > 0.0 && pc->planar_atlas_->last_floater_reg_.defined()) {
+                loss = loss + static_cast<float>(pc->planar_atlas_floater_reg_) * pc->planar_atlas_->last_floater_reg_;
+                pc->planar_atlas_->last_floater_reg_ = torch::Tensor();
+            }
 
             // Gentle canonical + temporal-smoothness regularization on per-frame exposure & pose jitter
             if (use_exp) {
@@ -1779,6 +1849,11 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
         pc->sparse_optimizer_->set_visibility_and_N(batch_visible, pc->xyz_.size(0));
         pc->sparse_optimizer_->step();
         pc->sparse_optimizer_->zero_grad(true);
+        if (has_planar_atlas && atlas_opt) {
+            atlas_opt->step();
+            atlas_opt->zero_grad();
+            pc->planar_atlas_->ClampParams();
+        }
 
         if (use_exp && per_frame_exp.defined()) {
             row_sparse_adam_step(per_frame_exp, exp_m, exp_v, exp_step, cur_exp_lr);
@@ -1862,6 +1937,10 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
     if (curve_csv.is_open()) {
         curve_csv.close();
         LOG(INFO) << "[GS3D-NDT] Saved training curve telemetry to " << save_path << "/training_curve.csv";
+    }
+    if (has_planar_atlas) {
+        pc->planar_atlas_->last_floater_reg_ = torch::Tensor();
+        pc->densifyAndPruneNDT(torch::zeros({pc->xyz_.size(0)}, gpu_f32), 1e9f, 0, 0.015f, 0);
     }
     pc->sh_degree_ = target_sh_degree;
     // Restore unscaled base LRs on sparse_optimizer_

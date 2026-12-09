@@ -181,7 +181,8 @@ RasterizeGaussiansBackwardCUDA(
     const int B,
     const torch::Tensor& sampleBuffer,
     const float lambda_erank,
-    const bool debug) 
+    const bool debug,
+    const torch::Tensor& dL_dout_final_T_scaled) 
 {
     const int P = means3D.size(0);
     const int H = dL_dout_color.size(1);
@@ -233,6 +234,9 @@ RasterizeGaussiansBackwardCUDA(
             reinterpret_cast<char*>(sampleBuffer.contiguous().data_ptr()),
             dL_dout_color.contiguous().data<float>(),
             dL_dout_depth.contiguous().data<float>(),
+            (dL_dout_final_T_scaled.defined() && dL_dout_final_T_scaled.numel() > 0)
+                ? dL_dout_final_T_scaled.contiguous().data_ptr<float>()
+                : nullptr,
             dL_dmeans2D.contiguous().data<float>(),
             dL_dconic.contiguous().data<float>(),  
             dL_dopacities.contiguous().data<float>(),

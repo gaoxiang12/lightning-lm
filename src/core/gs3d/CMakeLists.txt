@@ -52,6 +52,8 @@ add_library(${PROJECT_NAME}.gs3d SHARED
     gaussian.cpp
     ndt_anchor.cc
     ndt_transform.cu
+    planar_atlas.cc
+    planar_atlas_kernel.cu
     lidar_cam_sync.cc
     depth_completer.cpp
     viewer_c_api.cpp

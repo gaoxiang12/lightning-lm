@@ -46,6 +46,7 @@ namespace BACKWARD
 		const float* pixel_depth,
 		const float* dL_dpixels,
 		const float* dL_dpix_depth,
+		const float* dL_dpix_T_term,
 		float3* dL_dmean2D,
 		float4* dL_dconic2D,
 		float* dL_dopacity,

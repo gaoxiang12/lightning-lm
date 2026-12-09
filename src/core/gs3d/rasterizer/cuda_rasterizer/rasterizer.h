@@ -87,6 +87,7 @@ namespace CudaRasterizer {
 			char* sample_buffer,
 			const float* dL_dpix,
 			const float* dL_dpix_depth,
+			const float* dL_dpix_T_term,
 			float* dL_dmean2D,
 			float* dL_dconic,
 			float* dL_dopacity,

@@ -100,6 +100,20 @@ struct GSParams {
     bool tour_video_overlay_traj = true;
     bool tour_video_minimap = true;
 
+    // Hybrid Planar-NDT Differentiable Texture Atlas parameters
+    bool use_planar_atlas = false;
+    bool planar_atlas_include_walls = true;
+    double planar_atlas_texel_size = 0.012;
+    double planar_atlas_max_rms = 0.045;
+    double planar_atlas_cull_thick = 0.06;
+    int planar_atlas_min_voxels = 12;
+    int planar_atlas_warm_epochs = 6;
+    bool planar_atlas_auto_glass_punch = true;
+    float planar_atlas_glass_l1_thresh = 0.068f;
+    double planar_atlas_lr = 0.015;
+    double planar_atlas_tv_weight = 0.008;
+    double planar_atlas_floater_reg = 0.006;
+
     bool LoadFromYaml(const YAML::Node& root) {
         if (!root["gs3d"]) {
             return false;
@@ -192,6 +206,22 @@ struct GSParams {
         if (gs["tour_video_smooth"]) tour_video_smooth = gs["tour_video_smooth"].as<double>();
         if (gs["tour_video_overlay_traj"]) tour_video_overlay_traj = gs["tour_video_overlay_traj"].as<bool>();
         if (gs["tour_video_minimap"]) tour_video_minimap = gs["tour_video_minimap"].as<bool>();
+
+        if (gs["use_planar_atlas"]) use_planar_atlas = gs["use_planar_atlas"].as<bool>();
+        if (gs["planar_atlas_include_walls"])
+            planar_atlas_include_walls = gs["planar_atlas_include_walls"].as<bool>();
+        if (gs["planar_atlas_texel_size"]) planar_atlas_texel_size = gs["planar_atlas_texel_size"].as<double>();
+        if (gs["planar_atlas_max_rms"]) planar_atlas_max_rms = gs["planar_atlas_max_rms"].as<double>();
+        if (gs["planar_atlas_cull_thick"]) planar_atlas_cull_thick = gs["planar_atlas_cull_thick"].as<double>();
+        if (gs["planar_atlas_min_voxels"]) planar_atlas_min_voxels = gs["planar_atlas_min_voxels"].as<int>();
+        if (gs["planar_atlas_warm_epochs"]) planar_atlas_warm_epochs = gs["planar_atlas_warm_epochs"].as<int>();
+        if (gs["planar_atlas_auto_glass_punch"])
+            planar_atlas_auto_glass_punch = gs["planar_atlas_auto_glass_punch"].as<bool>();
+        if (gs["planar_atlas_glass_l1_thresh"])
+            planar_atlas_glass_l1_thresh = gs["planar_atlas_glass_l1_thresh"].as<float>();
+        if (gs["planar_atlas_lr"]) planar_atlas_lr = gs["planar_atlas_lr"].as<double>();
+        if (gs["planar_atlas_tv_weight"]) planar_atlas_tv_weight = gs["planar_atlas_tv_weight"].as<double>();
+        if (gs["planar_atlas_floater_reg"]) planar_atlas_floater_reg = gs["planar_atlas_floater_reg"].as<double>();
 
         return true;
     }

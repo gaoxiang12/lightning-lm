@@ -639,6 +639,13 @@ class GS3DRenderEngine:
             ctypes.POINTER(ctypes.c_uint8),
             ctypes.c_int64,
         ]
+        if hasattr(self.lib, "gs3d_viewer_get_planar_info"):
+            self.lib.gs3d_viewer_get_planar_info.restype = ctypes.c_int
+            self.lib.gs3d_viewer_get_planar_info.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_float),
+            ]
 
         self.handle = self.lib.gs3d_viewer_create()
         self.current_scene = None
@@ -662,12 +669,19 @@ class GS3DRenderEngine:
         if rc != 0:
             raise RuntimeError(f"gs3d_viewer_load_ply failed with code {rc} for {ply_path}")
 
+        n_planes = ctypes.c_int(0)
+        area_m2 = ctypes.c_float(0.0)
+        if hasattr(self.lib, "gs3d_viewer_get_planar_info"):
+            self.lib.gs3d_viewer_get_planar_info(self.handle, ctypes.byref(n_planes), ctypes.byref(area_m2))
+
         self.current_scene = name
         self.scene_meta = {
             "name": name,
             "ply_path": str(ply_path),
             "ply_mb": round(ply_path.stat().st_size / (1024 * 1024), 1),
             "num_gaussians": int(npts.value),
+            "num_planes": int(n_planes.value),
+            "planar_area_m2": round(float(area_m2.value), 1),
             "bbox_min": [float(bmin[0]), float(bmin[1]), float(bmin[2])],
             "bbox_max": [float(bmax[0]), float(bmax[1]), float(bmax[2])],
             "centroid": [float(cent[0]), float(cent[1]), float(cent[2])],
@@ -689,7 +703,6 @@ class GS3DRenderEngine:
             self.lidar_colors = np.zeros((0, 3), dtype=np.uint8)
 
         self.scene_meta["lidar_pts"] = int(len(self.lidar_xyz))
-
         s_dir = scene_dir if scene_dir is not None else ply_path.parent.parent
         traj_info = load_trajectory(s_dir)
         self.traj_xyz = traj_info["xyz"]
@@ -702,7 +715,8 @@ class GS3DRenderEngine:
             "points": traj_info["points"],
         }
 
-        print(f"[Viewer] Loaded '{name}': {npts.value:,} Gaussians ({self.scene_meta['ply_mb']} MB) + "
+        pa_str = f" + {n_planes.value} PlanarAtlas ({area_m2.value:.1f} m²)" if n_planes.value > 0 else ""
+        print(f"[Viewer] Loaded '{name}': {npts.value:,} Gaussians ({self.scene_meta['ply_mb']} MB){pa_str} + "
               f"{len(self.lidar_xyz):,} LiDAR pts + {traj_info['count']} traj pts ({traj_info['length']} m) "
               f"in {self.scene_meta['load_ms']} ms")
         return self.scene_meta
@@ -957,9 +971,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="row">
           <label>模式</label>
           <select id="render-mode">
-            <option value="0">RGB 渲染</option>
+            <option value="0">全场景融合 RGB (Hybrid)</option>
             <option value="2">分屏 RGB | 深度</option>
             <option value="1">Metric 深度 (Turbo)</option>
+            <option value="3">仅平面贴图 (Planar Atlas)</option>
+            <option value="4">仅非平面 3DGS</option>
           </select>
         </div>
         <div class="row">

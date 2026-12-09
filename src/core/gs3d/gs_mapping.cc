@@ -25,6 +25,7 @@
 #include "core/gs3d/gs_params.h"
 #include "core/gs3d/loss_utils.h"
 #include "core/gs3d/ndt_anchor.h"
+#include "core/gs3d/planar_atlas.h"
 #include "core/gs3d/tensor_utils.h"
 #include "core/system/async_message_process.h"
 
@@ -765,6 +766,51 @@ struct GSMapping::Impl {
                 view_idx_to_cam[static_cast<int>(i)] = cam;
             } else {
                 dataset_->test_cameras_.push_back(cam);
+            }
+        }
+
+        // 5.5 若启用混合平面可微贴图（PlanarAtlas）：构建共面大平面 + 热启动 + 自动玻璃镂空，并跳过已被贴图覆盖的平面初始高斯
+        if (params_.use_planar_atlas) {
+            PlanarAtlasOptions pa_opt;
+            pa_opt.include_walls = params_.planar_atlas_include_walls;
+            pa_opt.texel_size = params_.planar_atlas_texel_size;
+            pa_opt.max_rms_m = params_.planar_atlas_max_rms;
+            pa_opt.cull_thick_m = params_.planar_atlas_cull_thick;
+            pa_opt.min_voxels = params_.planar_atlas_min_voxels;
+            pa_opt.warm_epochs = params_.planar_atlas_warm_epochs;
+            pa_opt.auto_glass_punch = params_.planar_atlas_auto_glass_punch;
+            pa_opt.glass_l1_thresh = params_.planar_atlas_glass_l1_thresh;
+            pa_opt.atlas_lr = params_.planar_atlas_lr;
+            pa_opt.tv_weight = params_.planar_atlas_tv_weight;
+            pa_opt.floater_reg_weight = params_.planar_atlas_floater_reg;
+
+            auto atlas = std::make_shared<PlanarAtlas>();
+            if (atlas->BuildFromNDT(ndt_map, pa_opt)) {
+                atlas->WarmStartAndAutoPunch(dataset_->train_cameras_);
+                std::vector<InitialSubGaussian> filtered_gs;
+                filtered_gs.reserve(init_gs.size());
+                size_t skipped_planar = 0;
+                size_t skipped_completion = 0;
+                const double comp_thick = std::max(0.08, pa_opt.cull_thick_m);
+                for (auto& g : init_gs) {
+                    if (g.source == SubGaussianSource::PLANAR_RAY &&
+                        atlas->IsPointOnAtlas(g.pos_world, pa_opt.cull_thick_m)) {
+                        ++skipped_planar;
+                        continue;
+                    }
+                    if (g.source == SubGaussianSource::FREE_COMPLETION &&
+                        atlas->IsPointOnAtlas(g.pos_world, comp_thick)) {
+                        ++skipped_completion;
+                        continue;
+                    }
+                    filtered_gs.push_back(std::move(g));
+                }
+                LOG(INFO) << "[GS3D-NDT] PlanarAtlas skipped " << (skipped_planar + skipped_completion) << " / "
+                          << init_gs.size() << " redundant initial Gaussians (planar=" << skipped_planar
+                          << ", completion=" << skipped_completion
+                          << ") -> remaining init GS=" << filtered_gs.size();
+                init_gs = std::move(filtered_gs);
+                gaussians_->planar_atlas_ = atlas;
             }
         }
 

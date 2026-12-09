@@ -113,6 +113,17 @@ render(const std::shared_ptr<Camera>& viewpoint_camera,
     auto scales = pc->getScaling();  // (n, 3) 0-inf
     auto rotations = pc->getRotation();  // (n, 4)
 
+    // Effective world camera pose (tracks differentiable cam_delta_6d so PlanarAtlas stays locked to 3DGS)
+    torch::Tensor R_wc_eff, t_wc_eff;
+    const bool use_planar = (!no_color && pc->planar_atlas_ && pc->planar_atlas_->IsValid());
+    if (use_planar || (cam_delta_6d.defined() && cam_delta_6d.numel() == 6)) {
+        auto T_cw_base = viewpoint_camera->world_view_transform_.t();  // [4, 4]
+        auto R_cw_base = T_cw_base.index({torch::indexing::Slice(0, 3), torch::indexing::Slice(0, 3)});
+        auto t_cw_base = T_cw_base.index({torch::indexing::Slice(0, 3), 3});
+        R_wc_eff = R_cw_base.t();
+        t_wc_eff = -torch::matmul(R_wc_eff, t_cw_base);
+    }
+
     // Differentiable camera-frame SE(3) pose delta: T'_cw = dT_c * T_cw  <=>  p'_w = (T_wc * dT_c * T_cw) * p_w
     // Keeps NDT anchors 100% locked in LiDAR SLAM world frame while flowing exact SE(3) gradients into camera delta!
     if (cam_delta_6d.defined() && cam_delta_6d.numel() == 6) {
@@ -121,12 +132,11 @@ render(const std::shared_ptr<Camera>& viewpoint_camera,
         auto dq_c = expSO3ToQuat(d_omega);
         auto dR_c = quatToRotMat(dq_c);  // [3, 3]
 
-        // world_view_transform_ is transposed T_cw (row-vector convention), so T_cw = world_view_transform_.t()
         auto T_cw = viewpoint_camera->world_view_transform_.t();  // [4, 4]
         auto R_cw = T_cw.index({torch::indexing::Slice(0, 3), torch::indexing::Slice(0, 3)});
         auto t_cw = T_cw.index({torch::indexing::Slice(0, 3), 3});
-        auto R_wc = R_cw.t();
-        auto t_wc = -torch::matmul(R_wc, t_cw);
+        auto R_wc = R_wc_eff;
+        auto t_wc = t_wc_eff;
 
         // Conjugate delta into world frame: dR_w = R_wc * dR_c * R_cw, dt_w = R_wc * (dR_c * t_cw + d_trans) + t_wc
         auto dR_w = torch::matmul(torch::matmul(R_wc, dR_c), R_cw);
@@ -136,6 +146,12 @@ render(const std::shared_ptr<Camera>& viewpoint_camera,
         // Conjugate rotation quaternion: d_omega_w = R_wc * d_omega -> dq_w
         auto dq_w = expSO3ToQuat(torch::matmul(R_wc, d_omega));
         rotations = quatMulBroadcast(dq_w, rotations);
+
+        // Effective perturbed camera pose for PlanarAtlas ray intersection: R'_wc = R_wc * dR_c^T, t'_wc = t_wc - R'_wc * d_trans
+        if (use_planar) {
+            R_wc_eff = torch::matmul(R_wc, dR_c.t());
+            t_wc_eff = t_wc - torch::matmul(R_wc_eff, d_trans);
+        }
     }
     torch::Tensor dc = pc->getFeaturesDc();  // (n, 1, 3)
     torch::Tensor shs = pc->getFeaturesRest();  // (n, 15, 3)
@@ -156,6 +172,27 @@ render(const std::shared_ptr<Camera>& viewpoint_camera,
     auto radii = std::get<1>(rasterizer_result);
     auto rendered_depth = std::get<2>(rasterizer_result);
     auto rendered_final_T = std::get<3>(rasterizer_result);
+
+    if (use_planar) {
+        auto hit = pc->planar_atlas_->IntersectRays(
+            R_wc_eff, t_wc_eff,
+            viewpoint_camera->image_width_, viewpoint_camera->image_height_,
+            static_cast<float>(viewpoint_camera->fx_), static_cast<float>(viewpoint_camera->fy_),
+            static_cast<float>(viewpoint_camera->cx_), static_cast<float>(viewpoint_camera->cy_));
+        if (torch::GradMode::is_enabled()) {
+            auto d_fg_hw = rendered_depth.detach().squeeze(0);
+            auto T_fg_hw = rendered_final_T.squeeze(0);
+            auto near_plane_fg =
+                (hit.hit_mask > 0.5f) & (d_fg_hw > hit.depth - 0.22f) & (d_fg_hw < hit.depth + 0.08f);
+            pc->planar_atlas_->last_floater_reg_ =
+                ((1.0f - T_fg_hw) * near_plane_fg.to(torch::kFloat32)).mean();
+        }
+        auto c_planar = pc->planar_atlas_->SampleRGB(hit);
+        auto [c_hyb, d_hyb] = lightning::gs3d::PlanarAtlas::CompositeHybrid(
+            rendered_image, rendered_depth, rendered_final_T, c_planar, hit);
+        rendered_image = c_hyb;
+        rendered_depth = d_hyb;
+    }
 
     if (use_trained_exposure && !no_color) {
         torch::Tensor exp_mat = (cam_exposure_3x4.defined() && cam_exposure_3x4.dim() == 2 &&

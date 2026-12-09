@@ -397,6 +397,7 @@ PerGaussianRenderCUDA(
 	const float* __restrict__ pixel_depth,
 	const float* __restrict__ dL_dpixels,
 	const float* __restrict__ dL_dpix_depth,
+	const float* __restrict__ dL_dpix_T_term,
 	float3* __restrict__ dL_dmean2D,
 	float4* __restrict__ dL_dconic2D,
 	float* __restrict__ dL_dopacity,
@@ -469,6 +470,7 @@ PerGaussianRenderCUDA(
 	float dL_dpixel[C];
 	float ad;
 	float dL_dpixel_depth;
+	float dL_dT_term = 0.0f;
 	const float ddelx_dx = 0.5 * W;
 	const float ddely_dy = 0.5 * H;
 
@@ -523,6 +525,7 @@ PerGaussianRenderCUDA(
 		}
 		ad = my_warp.shfl_up(ad, 1);
 		dL_dpixel_depth = my_warp.shfl_up(dL_dpixel_depth, 1);
+		dL_dT_term = my_warp.shfl_up(dL_dT_term, 1);
 
 		// which pixel index should this thread deal with?
 		int idx = i - my_warp.thread_rank();
@@ -547,6 +550,7 @@ PerGaussianRenderCUDA(
 				dL_dpixel[ch] = dL_dpixels[ch * H * W + pix_id]; 
 			}
 			dL_dpixel_depth = dL_dpix_depth[pix_id];
+			dL_dT_term = (dL_dpix_T_term != nullptr) ? dL_dpix_T_term[pix_id] : 0.0f;
 		}
 
 		// do work
@@ -581,6 +585,7 @@ PerGaussianRenderCUDA(
 			const float &dL_dchannel = dL_dpixel_depth;
 			Register_dL_ddepth += dchannel_dcolor * dL_dchannel;
 			dL_dalpha += ((depth * T) - alpha_inverse * (-ad)) * dL_dchannel;
+			dL_dalpha -= alpha_inverse * dL_dT_term;
 			T *= (1.0f - alpha);
 
 
@@ -715,6 +720,7 @@ void BACKWARD::render(
 	const float* pixel_depth,
 	const float* dL_dpixels,
 	const float* dL_dpix_depth,
+	const float* dL_dpix_T_term,
 	float3* dL_dmean2D,
 	float4* dL_dconic2D,
 	float* dL_dopacity,
@@ -743,6 +749,7 @@ void BACKWARD::render(
 		pixel_depth,
 		dL_dpixels,
 		dL_dpix_depth,
+		dL_dpix_T_term,
 		dL_dmean2D,
 		dL_dconic2D,
 		dL_dopacity,

@@ -96,7 +96,8 @@ GaussianRasterizerFunction::forward(
                             geomBuffer,
                             binningBuffer,
                             imgBuffer,
-                            sampleBuffer});
+                            sampleBuffer,
+                            final_T});
     return {color, radii, depth, final_T};
 }
 
@@ -133,11 +134,16 @@ GaussianRasterizerFunction::backward(
     auto binningBuffer = saved[13];
     auto imgBuffer = saved[14];
     auto sampleBuffer = saved[15];
+    auto final_T = saved[16];
 
     auto dL_dcolor = grad_outputs[0];
     // auto dL_dradii = grad_outputs[1];
     auto dL_ddepth = grad_outputs[2];
-    // auto dL_dfinal_T = grad_outputs[3];
+    auto dL_dfinal_T = grad_outputs[3];
+    torch::Tensor dL_dT_term;
+    if (dL_dfinal_T.defined() && dL_dfinal_T.numel() > 0) {
+        dL_dT_term = (dL_dfinal_T * final_T).contiguous();
+    }
     auto rasterization_backward_result = RasterizeGaussiansBackwardCUDA(
         bg,
         means3D,
@@ -168,7 +174,8 @@ GaussianRasterizerFunction::backward(
         num_buckets,
         sampleBuffer,
         lambda_erank,
-        false
+        false,
+        dL_dT_term
     );
 
     return {

@@ -80,7 +80,8 @@ RasterizeGaussiansBackwardCUDA(
 	const int B,
 	const torch::Tensor& sampleBuffer,
 	const float lambda_erank,
-	const bool debug);
+	const bool debug,
+	const torch::Tensor& dL_dout_final_T_scaled = torch::Tensor());
 
 void adamUpdate(
 	torch::Tensor &param,

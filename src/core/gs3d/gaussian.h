@@ -29,6 +29,7 @@
 #include "core/gs3d/gs_params.h"
 #include "core/gs3d/ndt_anchor.h"
 #include "core/gs3d/optim_utils.h"
+#include "core/gs3d/planar_atlas.h"
 #include "core/gs3d/rasterizer/renderer.h"
 #include "core/gs3d/simple-knn/spatial.h"
 #include "core/gs3d/tinyply.h"
@@ -199,6 +200,11 @@ class GaussianModel {
     std::shared_ptr<torch::optim::Adam> optimizer_;
     std::shared_ptr<SparseGaussianAdam> sparse_optimizer_;
     std::shared_ptr<torch::optim::Adam> exposure_optimizer_;
+
+    // Optional Differentiable Planar-NDT Texture Atlas for Hybrid 3DGS Rendering & Joint Training
+    std::shared_ptr<lightning::gs3d::PlanarAtlas> planar_atlas_;
+    double planar_atlas_tv_weight_ = 0.008;
+    double planar_atlas_floater_reg_ = 0.006;
 
     bool is_init_;
     torch::Tensor bg_;
