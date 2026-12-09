@@ -171,6 +171,12 @@ gs3d:
   ndt_add_completion_free_gs: true
   ndt_completion_max_depth: 40.0
   offline_total_iters: 15000
+  offline_min_passes_per_view: 55.0   # 大场景自适应保底单图访问轮数（<=0 关闭）
+  offline_max_total_iters: 150000     # 自适应总视角渲染次数安全上限（<=0 不限）
+  offline_batch_size: 4               # 多视角梯度累积 Batch 大小（联合可见性 SparseAdam + sqrt(B) 学习率缩放）
+  offline_spatial_block_size: 40.0    # 空间分块边长（米），使每个 Batch 采到视锥重叠的邻近视角（<=0 关闭）
+  offline_hard_view_ratio: 0.25       # 在线难例/轨迹稀疏/高纹理视角加权采样比例（其余 75% 为无放回全覆盖）
+  offline_eval_interval: 0            # 0=自动输出约10个训练曲线监测点（training_curve.csv），<0 关闭
   offline_max_gaussians: 0     # <= 0 表示无硬性上限，按场景复杂度和梯度自然增密收敛
   refine_extrinsic: true
   refine_cam_poses: true

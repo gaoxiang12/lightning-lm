@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """
-Route-1 (DLSS-style lightweight 2D neural refiner) feasibility evaluator for 3DGS.
+Route-1 (DLSS-style lightweight 2D neural refiner) comprehensive feasibility evaluator for 3DGS.
 Strictly matches C++ evaluation metrics in src/core/gs3d/loss_utils.h & gaussian.cpp
-(PSNR, SSIM with 11x11 Gaussian sigma=1.5, TorchScript lpips_alex.pt), plus temporal
-consistency and real-time inference speed benchmarks.
+(PSNR, SSIM with 11x11 Gaussian sigma=1.5, TorchScript lpips_alex.pt), plus:
+1. Oracle error decomposition (exposure shift vs 1-2px pose misalignment)
+2. Full-res 1:1 refinement (Per-Scene & Cross-Scene Same-Camera Zero-Shot)
+3. Input modality ablation (RGB vs RGBD vs Causal Temporal RGB vs Causal Temporal RGBD)
+4. True DLSS 2x Super-Resolution benchmark (320x256 -> 640x512, Cross-Scene Zero-Shot)
+5. Real-time inference speed benchmark (640x512, FP32 & BF16)
 
-Zero Test-GT leakage:
-- per_scene: trains ONLY on target scene's train_*.jpg (85% train / 15% val), evaluates on test_*.jpg.
-- cross_same_cam (FAST-LIVO2): trains on disjoint FAST-LIVO2 scene(s), zero-shot evaluates on target.
-- cross_all (Leave-One-Scene-Out): trains on all physically disjoint scenes (including UoSM), zero-shot evaluates on target.
+Zero Test-GT leakage guaranteed across all modes.
 """
 
 import argparse
@@ -154,6 +155,7 @@ class SceneData:
         self.splits: List[str] = []
         self.filenames: List[str] = []
         self.renders: List[np.ndarray] = []
+        self.renders_lr2x: List[np.ndarray] = []  # 2x downsampled -> bicubic upsampled (simulates 1/4-pixel rasterization)
         self.gts: List[np.ndarray] = []
         depth_bgrs: List[np.ndarray] = []
 
@@ -165,28 +167,44 @@ class SceneData:
             self.splits.append(split)
             self.filenames.append(fn)
             self.renders.append(r)
+            h, w = r.shape[:2]
+            lr = cv2.resize(r, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
+            up = cv2.resize(lr, (w, h), interpolation=cv2.INTER_CUBIC)
+            self.renders_lr2x.append(up)
             self.gts.append(g)
             if load_depth:
                 depth_bgrs.append(d)
 
         self.depths: Optional[List[np.ndarray]] = invert_jet_batch(depth_bgrs, device) if load_depth else None
+        self.depths_lr2x: Optional[List[np.ndarray]] = None
+        if self.depths is not None:
+            self.depths_lr2x = []
+            for dm in self.depths:
+                h, w = dm.shape[:2]
+                dlr = cv2.resize(dm, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
+                self.depths_lr2x.append(cv2.resize(dlr, (w, h), interpolation=cv2.INTER_LINEAR))
+
         self.train_indices = [i for i, s in enumerate(self.splits) if s == "train"]
         self.test_indices = [i for i, s in enumerate(self.splits) if s == "test"]
         self.H, self.W = self.renders[0].shape[:2]
 
-    def get_input_np(self, idx: int, input_mode: str, crop: Optional[Tuple[int, int, int]] = None) -> np.ndarray:
-        """crop = (y0, x0, ps) if cropping before float conversion."""
+    def get_input_np(
+        self, idx: int, input_mode: str, crop: Optional[Tuple[int, int, int]] = None, lr2x: bool = False
+    ) -> np.ndarray:
+        rgb_src = self.renders_lr2x if lr2x else self.renders
+        dep_src = self.depths_lr2x if lr2x else self.depths
+
         def _rgb(k: int) -> np.ndarray:
-            k = max(0, min(len(self.renders) - 1, k))
-            arr = self.renders[k]
+            k = max(0, min(len(rgb_src) - 1, k))
+            arr = rgb_src[k]
             if crop is not None:
                 y0, x0, ps = crop
                 arr = arr[y0 : y0 + ps, x0 : x0 + ps]
             return arr.astype(np.float32).transpose(2, 0, 1) * (1.0 / 255.0)
 
         def _depth(k: int) -> np.ndarray:
-            k = max(0, min(len(self.depths) - 1, k))
-            arr = self.depths[k]
+            k = max(0, min(len(dep_src) - 1, k))
+            arr = dep_src[k]
             if crop is not None:
                 y0, x0, ps = crop
                 arr = arr[y0 : y0 + ps, x0 : x0 + ps]
@@ -218,29 +236,28 @@ def get_in_channels(input_mode: str) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Fast Checkerboard-Free DLSS-style Residual U-Net (~0.71M params, ~2.5ms BF16)
+# Rock-Solid DLSS-style Residual U-Net (GroupNorm + 0.1 ResScale + Bilinear+Conv)
 # ---------------------------------------------------------------------------
 
-class ResBlock(nn.Module):
+class StableResBlock(nn.Module):
     def __init__(self, c: int):
         super().__init__()
         self.net = nn.Sequential(
+            nn.GroupNorm(8, c),
+            nn.SiLU(inplace=True),
             nn.Conv2d(c, c, 3, padding=1),
+            nn.GroupNorm(8, c),
             nn.SiLU(inplace=True),
             nn.Conv2d(c, c, 3, padding=1),
         )
-        self.act = nn.SiLU(inplace=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.act(x + self.net(x))
+        return x + 0.1 * self.net(x)
 
 
-class FastGSRefiner(nn.Module):
+class StableGSRefiner(nn.Module):
     """
-    Lightweight, BatchNorm-free, Bilinear+Conv Residual U-Net (~0.71M params at width=32).
-    - No BatchNorm (zero cross-scene statistic shift)
-    - No PixelShuffle / TransposedConv (zero checkerboard/stripe artifacts)
-    - Zero-initialized output conv (starts as exact identity of raw 3DGS render)
+    Numerically rock-solid, BatchNorm-free, Checkerboard-free Residual U-Net (~0.71M params).
     """
     def __init__(self, input_mode: str = "rgb", width: int = 32):
         super().__init__()
@@ -254,12 +271,12 @@ class FastGSRefiner(nn.Module):
             self.rgb_slice = slice(8, 11)
 
         c1, c2, c3 = width, width * 2, width * 4
-        self.stem = nn.Sequential(nn.Conv2d(in_ch, c1, 3, padding=1), nn.SiLU(inplace=True))
-        self.e1 = ResBlock(c1)
-        self.d1 = nn.Sequential(nn.Conv2d(c1, c2, 3, stride=2, padding=1), nn.SiLU(inplace=True), ResBlock(c2))
-        self.d2 = nn.Sequential(nn.Conv2d(c2, c3, 3, stride=2, padding=1), nn.SiLU(inplace=True), ResBlock(c3))
-        self.u2 = nn.Sequential(nn.Conv2d(c3 + c2, c2, 3, padding=1), nn.SiLU(inplace=True), ResBlock(c2))
-        self.u1 = nn.Sequential(nn.Conv2d(c2 + c1, c1, 3, padding=1), nn.SiLU(inplace=True), ResBlock(c1))
+        self.stem = nn.Conv2d(in_ch, c1, 3, padding=1)
+        self.e1 = StableResBlock(c1)
+        self.d1 = nn.Sequential(nn.Conv2d(c1, c2, 3, stride=2, padding=1), StableResBlock(c2))
+        self.d2 = nn.Sequential(nn.Conv2d(c2, c3, 3, stride=2, padding=1), StableResBlock(c3))
+        self.u2 = nn.Sequential(nn.Conv2d(c3 + c2, c2, 3, padding=1), StableResBlock(c2))
+        self.u1 = nn.Sequential(nn.Conv2d(c2 + c1, c1, 3, padding=1), StableResBlock(c1))
         self.out = nn.Conv2d(c1, 3, 3, padding=1)
         nn.init.zeros_(self.out.weight)
         nn.init.zeros_(self.out.bias)
@@ -275,15 +292,23 @@ class FastGSRefiner(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# Dataset, Training, Evaluation & Benchmarking
+# Dataset, Training, Evaluation, Oracle Diagnosis & Speed Benchmark
 # ---------------------------------------------------------------------------
 
 class PatchDataset(torch.utils.data.Dataset):
-    def __init__(self, samples: List[Tuple[SceneData, int]], input_mode: str, patch_size: int = 256, augment: bool = True):
+    def __init__(
+        self,
+        samples: List[Tuple[SceneData, int]],
+        input_mode: str,
+        patch_size: int = 256,
+        augment: bool = True,
+        lr2x: bool = False,
+    ):
         self.samples = samples
         self.input_mode = input_mode
         self.patch_size = patch_size
         self.augment = augment
+        self.lr2x = lr2x
 
     def __len__(self) -> int:
         return len(self.samples)
@@ -296,7 +321,7 @@ class PatchDataset(torch.utils.data.Dataset):
             y0 = np.random.randint(0, scene.H - ps + 1)
             x0 = np.random.randint(0, scene.W - ps + 1)
             crop = (y0, x0, ps)
-        inp = scene.get_input_np(idx, self.input_mode, crop=crop)
+        inp = scene.get_input_np(idx, self.input_mode, crop=crop, lr2x=self.lr2x)
         gt = scene.get_gt_np(idx, crop=crop)
         if self.augment and np.random.rand() < 0.5:
             inp = inp[:, :, ::-1].copy()
@@ -313,6 +338,7 @@ def evaluate_scene(
     device: torch.device,
     lpips_fn,
     ssim_window: torch.Tensor,
+    lr2x: bool = False,
     save_vis_dir: Optional[str] = None,
     vis_count: int = 4,
 ) -> Dict[str, float]:
@@ -322,11 +348,10 @@ def evaluate_scene(
     psnr_sum = 0.0
     ssim_sum = 0.0
     lpips_sum = 0.0
+    delta_l1_sum = 0.0
     n = len(indices)
 
     t_err_sum = 0.0
-    t_diff_pred_sum = 0.0
-    t_diff_gt_sum = 0.0
     t_pairs = 0
     prev_fid = None
     prev_pred = None
@@ -341,27 +366,28 @@ def evaluate_scene(
     bs = 16
     for start in range(0, n, bs):
         batch_idxs = indices[start : start + bs]
-        inps = np.stack([scene.get_input_np(idx, input_mode) for idx in batch_idxs], axis=0)
+        inps = np.stack([scene.get_input_np(idx, input_mode, lr2x=lr2x) for idx in batch_idxs], axis=0)
         gts = np.stack([scene.get_gt_np(idx) for idx in batch_idxs], axis=0)
 
         inp_t = torch.from_numpy(inps).to(device)
         gt_t = torch.from_numpy(gts).to(device).clamp(0.0, 1.0)
 
-        if model is None:
-            if input_mode in ("rgb", "rgbd"):
-                pred_t = inp_t[:, :3].clamp(0.0, 1.0)
-            elif input_mode == "temporal_rgb":
-                pred_t = inp_t[:, 6:9].clamp(0.0, 1.0)
-            else:
-                pred_t = inp_t[:, 8:11].clamp(0.0, 1.0)
+        if input_mode in ("rgb", "rgbd"):
+            base_t = inp_t[:, :3].clamp(0.0, 1.0)
+        elif input_mode == "temporal_rgb":
+            base_t = inp_t[:, 6:9].clamp(0.0, 1.0)
         else:
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                pred_t = model(inp_t)
-            pred_t = pred_t.float().clamp(0.0, 1.0)
+            base_t = inp_t[:, 8:11].clamp(0.0, 1.0)
+
+        if model is None:
+            pred_t = base_t
+        else:
+            pred_t = model(inp_t).clamp(0.0, 1.0)
 
         psnr_sum += compute_psnr(pred_t, gt_t).sum().item()
         ssim_sum += compute_ssim(pred_t, gt_t, ssim_window).sum().item()
         lpips_sum += lpips_fn(pred_t, gt_t).item()
+        delta_l1_sum += (pred_t - base_t).abs().mean(dim=(1, 2, 3)).sum().item() * 255.0
 
         for j in range(pred_t.shape[0]):
             idx = batch_idxs[j]
@@ -369,18 +395,14 @@ def evaluate_scene(
             cur_p = pred_t[j]
             cur_g = gt_t[j]
             if prev_fid is not None and fid == prev_fid + 1:
-                dp = cur_p - prev_pred
-                dg = cur_g - prev_gt
-                t_err_sum += (dp - dg).abs().mean().item()
-                t_diff_pred_sum += dp.abs().mean().item()
-                t_diff_gt_sum += dg.abs().mean().item()
+                t_err_sum += ((cur_p - prev_pred) - (cur_g - prev_gt)).abs().mean().item()
                 t_pairs += 1
             prev_fid = fid
             prev_pred = cur_p
             prev_gt = cur_g
 
             if idx in vis_set:
-                base_rgb = scene.renders[idx]
+                base_rgb = scene.renders_lr2x[idx] if lr2x else scene.renders[idx]
                 gt_rgb = scene.gts[idx]
                 pred_rgb = (cur_p.permute(1, 2, 0).cpu().numpy() * 255.0 + 0.5).clip(0, 255).astype(np.uint8)
                 err_base = np.abs(base_rgb.astype(np.float32) - gt_rgb.astype(np.float32)).mean(axis=2)
@@ -388,10 +410,7 @@ def evaluate_scene(
                 err_base_vis = cv2.applyColorMap((err_base * 5.0).clip(0, 255).astype(np.uint8), cv2.COLORMAP_INFERNO)
                 err_ref_vis = cv2.applyColorMap((err_ref * 5.0).clip(0, 255).astype(np.uint8), cv2.COLORMAP_INFERNO)
 
-                p_b = compute_psnr(
-                    torch.from_numpy(base_rgb.transpose(2, 0, 1)[None].astype(np.float32) / 255.0).to(device),
-                    cur_g.unsqueeze(0),
-                ).item()
+                p_b = compute_psnr(base_t[j : j + 1], cur_g.unsqueeze(0)).item()
                 p_r = compute_psnr(cur_p.unsqueeze(0), cur_g.unsqueeze(0)).item()
 
                 top = np.concatenate(
@@ -408,14 +427,14 @@ def evaluate_scene(
                 diff_gain[:, :, 2] = np.clip(-delta_err, 0, 255).astype(np.uint8)
                 bot = np.concatenate([err_base_vis, err_ref_vis, diff_gain], axis=1)
                 panel = np.concatenate([top, bot], axis=0)
-                cv2.putText(panel, f"3DGS Base ({p_b:.2f}dB)", (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+                lbl = "LR2x Bicubic" if lr2x else "3DGS Base"
+                cv2.putText(panel, f"{lbl} ({p_b:.2f}dB)", (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
                 cv2.putText(panel, f"Refined ({p_r:.2f}dB, {p_r - p_b:+.2f})", (652, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
                 cv2.putText(panel, "GT", (1292, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
                 cv2.putText(panel, "Base 5x Err", (12, 540), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
                 cv2.putText(panel, "Refined 5x Err", (652, 540), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
                 cv2.putText(panel, "Green=Better / Red=Worse", (1292, 540), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (255, 255, 255), 2)
-                out_path = os.path.join(save_vis_dir, f"{scene.filenames[idx].replace('.jpg', '')}.png")
-                cv2.imwrite(out_path, panel)
+                cv2.imwrite(os.path.join(save_vis_dir, f"{scene.filenames[idx].replace('.jpg', '')}.png"), panel)
 
     return {
         "n_views": n,
@@ -423,9 +442,7 @@ def evaluate_scene(
         "ssim": ssim_sum / max(1, n),
         "lpips": lpips_sum / max(1, n),
         "temporal_diff_err": t_err_sum / max(1, t_pairs),
-        "temporal_pred_mag": t_diff_pred_sum / max(1, t_pairs),
-        "temporal_gt_mag": t_diff_gt_sum / max(1, t_pairs),
-        "temporal_pairs": t_pairs,
+        "mean_delta_255": delta_l1_sum / max(1, n),
     }
 
 
@@ -441,33 +458,47 @@ def train_refiner(
     device: torch.device,
     lpips_fn,
     ssim_window: torch.Tensor,
-    init_state_dict: Optional[dict] = None,
+    lr2x: bool = False,
     seed: int = 42,
-) -> Tuple[FastGSRefiner, float]:
+) -> Tuple[StableGSRefiner, float]:
     torch.manual_seed(seed)
     np.random.seed(seed)
 
-    model = FastGSRefiner(input_mode=input_mode, width=width).to(device)
-    if init_state_dict is not None:
-        model.load_state_dict(init_state_dict)
-
+    model = StableGSRefiner(input_mode=input_mode, width=width).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=steps, eta_min=lr * 0.05)
 
-    # Cap validation set to at most 80 evenly spaced samples for snappy validation
-    if len(val_samples) > 80:
-        val_eval = [val_samples[k] for k in np.linspace(0, len(val_samples) - 1, 80, dtype=int)]
-    else:
-        val_eval = val_samples
+    val_eval = (
+        [val_samples[k] for k in np.linspace(0, len(val_samples) - 1, 64, dtype=int)]
+        if len(val_samples) > 64
+        else val_samples
+    )
 
-    ds = PatchDataset(train_samples, input_mode=input_mode, patch_size=256, augment=True)
+    ds = PatchDataset(train_samples, input_mode=input_mode, patch_size=256, augment=True, lr2x=lr2x)
     loader = torch.utils.data.DataLoader(
         ds, batch_size=batch_size, shuffle=True, num_workers=0, pin_memory=True, drop_last=len(ds) >= batch_size
     )
 
-    best_val_score = -1e9
+    # Evaluate step-0 baseline on val so we only pick a checkpoint if it actually improves val
+    def _eval_val() -> float:
+        model.eval()
+        vp_sum, vl_sum = 0.0, 0.0
+        with torch.no_grad():
+            for k in range(0, len(val_eval), 16):
+                chunk = val_eval[k : k + 16]
+                vi = torch.from_numpy(np.stack([s.get_input_np(idx, input_mode, lr2x=lr2x) for s, idx in chunk], axis=0)).to(device)
+                vg = torch.from_numpy(np.stack([s.get_gt_np(idx) for s, idx in chunk], axis=0)).to(device).clamp(0, 1)
+                vp = model(vi).clamp(0.0, 1.0)
+                vp_sum += compute_psnr(vp, vg).sum().item()
+                if loss_mode == "l1_ssim_lpips":
+                    vl_sum += lpips_fn(vp, vg).item()
+        vp_mean = vp_sum / max(1, len(val_eval))
+        vl_mean = vl_sum / max(1, len(val_eval))
+        return vp_mean - (6.0 * vl_mean if loss_mode == "l1_ssim_lpips" else 0.0)
+
+    best_val_score = _eval_val()
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-    eval_interval = max(100, steps // 6)
+    eval_interval = max(100, steps // 5)
 
     t0 = time.time()
     step = 0
@@ -480,14 +511,13 @@ def train_refiner(
             gt = gt.to(device, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                pred = model(inp)
-                l1 = F.l1_loss(pred, gt)
-                ssim_val = compute_ssim(pred.float().clamp(0.0, 1.0), gt.float(), ssim_window).mean()
-                loss = l1 + 0.2 * (1.0 - ssim_val)
-                if loss_mode == "l1_ssim_lpips":
-                    lp = lpips_fn(pred.float().clamp(0.0, 1.0), gt.float()).squeeze() / pred.shape[0]
-                    loss = loss + 0.05 * lp
+            pred = model(inp)
+            l1 = F.l1_loss(pred, gt)
+            ssim_val = compute_ssim(pred.clamp(0.0, 1.0), gt, ssim_window).mean()
+            loss = l1 + 0.2 * (1.0 - ssim_val)
+            if loss_mode == "l1_ssim_lpips":
+                lp = lpips_fn(pred.clamp(0.0, 1.0), gt).squeeze() / pred.shape[0]
+                loss = loss + 0.05 * lp
 
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -496,23 +526,7 @@ def train_refiner(
             step += 1
 
             if step % eval_interval == 0 or step == steps:
-                model.eval()
-                val_psnr = 0.0
-                val_lpips = 0.0
-                with torch.no_grad():
-                    for k in range(0, len(val_eval), 16):
-                        chunk = val_eval[k : k + 16]
-                        vi = torch.from_numpy(np.stack([s.get_input_np(idx, input_mode) for s, idx in chunk], axis=0)).to(device)
-                        vg = torch.from_numpy(np.stack([s.get_gt_np(idx) for s, idx in chunk], axis=0)).to(device).clamp(0, 1)
-                        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                            vp = model(vi)
-                        vp = vp.float().clamp(0.0, 1.0)
-                        val_psnr += compute_psnr(vp, vg).sum().item()
-                        if loss_mode == "l1_ssim_lpips":
-                            val_lpips += lpips_fn(vp, vg).item()
-                val_psnr /= max(1, len(val_eval))
-                val_lpips /= max(1, len(val_eval))
-                score = val_psnr - (5.0 * val_lpips if loss_mode == "l1_ssim_lpips" else 0.0)
+                score = _eval_val()
                 if score > best_val_score:
                     best_val_score = score
                     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -522,9 +536,55 @@ def train_refiner(
     return model, train_sec
 
 
+def oracle_error_diagnosis(scene: SceneData, stride: int = 5) -> Dict[str, float]:
+    """Quantify unobservable per-frame exposure error and 1-2px pose misalignment error on test set."""
+    idxs = scene.test_indices[::stride]
+    p_raw, p_exp, p_shift, p_both = [], [], [], []
+    for idx in idxs:
+        r = scene.renders[idx].astype(np.float32) * (1.0 / 255.0)
+        g = scene.gts[idx].astype(np.float32) * (1.0 / 255.0)
+        p_raw.append(10.0 * np.log10(1.0 / max(1e-10, float(np.mean((r - g) ** 2)))))
+
+        # Global per-channel affine exposure alignment
+        r_exp = np.empty_like(r)
+        for c in range(3):
+            A = np.stack([r[:, :, c].ravel(), np.ones(r.shape[0] * r.shape[1], np.float32)], axis=1)
+            coef, *_ = np.linalg.lstsq(A, g[:, :, c].ravel(), rcond=None)
+            r_exp[:, :, c] = np.clip(r[:, :, c] * coef[0] + coef[1], 0.0, 1.0)
+        p_exp.append(10.0 * np.log10(1.0 / max(1e-10, float(np.mean((r_exp - g) ** 2)))))
+
+        # Integer 2D shift alignment (-2..+2 px)
+        best_m, best_dy, best_dx = 1e9, 0, 0
+        for dy in (-2, -1, 0, 1, 2):
+            for dx in (-2, -1, 0, 1, 2):
+                rs = np.roll(np.roll(r, dy, axis=0), dx, axis=1)
+                m = float(np.mean((rs[2:-2, 2:-2] - g[2:-2, 2:-2]) ** 2))
+                if m < best_m:
+                    best_m, best_dy, best_dx = m, dy, dx
+        p_shift.append(10.0 * np.log10(1.0 / max(1e-10, best_m)))
+
+        # Both integer shift + affine exposure
+        rs_best = np.roll(np.roll(r, best_dy, axis=0), best_dx, axis=1)[2:-2, 2:-2]
+        g_crop = g[2:-2, 2:-2]
+        rs_exp = np.empty_like(rs_best)
+        for c in range(3):
+            A = np.stack([rs_best[:, :, c].ravel(), np.ones(rs_best.shape[0] * rs_best.shape[1], np.float32)], axis=1)
+            coef, *_ = np.linalg.lstsq(A, g_crop[:, :, c].ravel(), rcond=None)
+            rs_exp[:, :, c] = np.clip(rs_best[:, :, c] * coef[0] + coef[1], 0.0, 1.0)
+        p_both.append(10.0 * np.log10(1.0 / max(1e-10, float(np.mean((rs_exp - g_crop) ** 2)))))
+
+    return {
+        "n_sampled": len(idxs),
+        "raw_psnr": float(np.mean(p_raw)),
+        "oracle_exp_psnr": float(np.mean(p_exp)),
+        "oracle_shift_psnr": float(np.mean(p_shift)),
+        "oracle_shift_and_exp_psnr": float(np.mean(p_both)),
+    }
+
+
 @torch.no_grad()
 def benchmark_speed(input_mode: str, width: int, device: torch.device, h: int = 512, w: int = 640) -> Dict[str, float]:
-    model = FastGSRefiner(input_mode=input_mode, width=width).to(device).eval()
+    model = StableGSRefiner(input_mode=input_mode, width=width).to(device).eval()
     n_params = sum(p.numel() for p in model.parameters())
     x = torch.randn(1, get_in_channels(input_mode), h, w, device=device)
 
@@ -556,8 +616,7 @@ def _collect_disjoint_samples(
     scenes: Dict[str, SceneData], exclude_group: str, same_domain: Optional[str] = None
 ) -> Tuple[List[Tuple[SceneData, int]], List[Tuple[SceneData, int]]]:
     fit, val = [], []
-    for name in ALL_SCENES:
-        sc = scenes[name]
+    for name, sc in scenes.items():
         if sc.group == exclude_group:
             continue
         if same_domain is not None and sc.domain != same_domain:
@@ -575,18 +634,19 @@ def _fmt_delta(te: Dict[str, float], base: Dict[str, float]) -> str:
         f"PSNR={te['psnr']:.2f} ({te['psnr']-base['psnr']:+.2f}) "
         f"SSIM={te['ssim']:.4f} ({te['ssim']-base['ssim']:+.4f}) "
         f"LPIPS={te['lpips']:.4f} ({te['lpips']-base['lpips']:+.4f}) "
-        f"tErr={te['temporal_diff_err']:.5f} ({te['temporal_diff_err']-base['temporal_diff_err']:+.5f})"
+        f"tErr={te['temporal_diff_err']:.5f} ({te['temporal_diff_err']-base['temporal_diff_err']:+.5f}) "
+        f"|d|={te['mean_delta_255']:.2f}"
     )
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--out_dir", type=str, default=os.path.join(WORKSPACE_ROOT, "results/gs_refiner_eval"))
-    parser.add_argument("--exp", type=str, default="all", choices=["baseline", "core", "ablation", "speed", "all"])
     parser.add_argument("--width", type=int, default=32)
-    parser.add_argument("--steps_per_scene", type=int, default=600)
-    parser.add_argument("--steps_cross_scene", type=int, default=1200)
+    parser.add_argument("--steps_per_scene", type=int, default=500)
+    parser.add_argument("--steps_cross_scene", type=int, default=1000)
     parser.add_argument("--batch_size", type=int, default=16)
+    parser.add_argument("--resume", action="store_true", help="Load results_stable.json and skip completed stages")
     args = parser.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -597,74 +657,85 @@ def main():
     lpips_fn = torch.jit.load(LPIPS_PATH, map_location=device).eval()
     ssim_window = create_ssim_window(11, 3, device)
 
-    out_json = os.path.join(args.out_dir, "results.json")
-    summary = OrderedDict(json.load(open(out_json))) if os.path.exists(out_json) else OrderedDict()
+    out_json = os.path.join(args.out_dir, "results_stable.json")
+    summary = OrderedDict(json.load(open(out_json))) if (args.resume and os.path.exists(out_json)) else OrderedDict()
 
     def _flush():
         with open(out_json, "w") as f:
             json.dump(summary, f, indent=2)
 
+    need_all_scenes = not (args.resume and "per_scene_rgbd" in summary and "baseline" in summary)
+    scenes_to_load = ALL_SCENES if need_all_scenes else ["cbd_building_01_15k", "retail_street_15k", "retail_street_uncapped"]
+
     t_load = time.time()
     scenes: Dict[str, SceneData] = {}
-    for s in ALL_SCENES:
+    for s in scenes_to_load:
         print(f"[INFO] Loading scene: {s} ...")
         scenes[s] = SceneData(s, load_depth=True, device=device)
-        print(f"       train={len(scenes[s].train_indices)}, test={len(scenes[s].test_indices)}, size={scenes[s].W}x{scenes[s].H}")
-    print(f"[INFO] All scenes loaded in {time.time() - t_load:.1f}s")
+    print(f"[INFO] Loaded {len(scenes)} scenes in {time.time() - t_load:.1f}s")
 
-    # 1. Baseline
-    print("\n========== [1/5] Baseline 3DGS Evaluation ==========")
-    baseline_res = {}
-    for s in ALL_SCENES:
-        tr = evaluate_scene(scenes[s], scenes[s].train_indices, None, "rgb", device, lpips_fn, ssim_window)
-        te = evaluate_scene(scenes[s], scenes[s].test_indices, None, "rgb", device, lpips_fn, ssim_window)
-        baseline_res[s] = {"train": tr, "test": te}
-        print(
-            f"[Baseline] {s:24s} | Train: PSNR={tr['psnr']:.2f} SSIM={tr['ssim']:.4f} LPIPS={tr['lpips']:.4f} "
-            f"| Test: PSNR={te['psnr']:.2f} SSIM={te['ssim']:.4f} LPIPS={te['lpips']:.4f} tErr={te['temporal_diff_err']:.5f}"
-        )
-    summary["baseline"] = baseline_res
-    _flush()
+    # 1. Baseline + Oracle Error Diagnosis
+    if "baseline" in summary and "oracle_diagnosis" in summary:
+        print("\n========== [1/6] Skipping Baseline & Oracle (loaded from resume) ==========")
+        baseline_res = summary["baseline"]
+    else:
+        print("\n========== [1/6] Baseline 3DGS & Oracle Error Decomposition ==========")
+        baseline_res, oracle_res = {}, {}
+        for s in ALL_SCENES:
+            tr = evaluate_scene(scenes[s], scenes[s].train_indices, None, "rgb", device, lpips_fn, ssim_window)
+            te = evaluate_scene(scenes[s], scenes[s].test_indices, None, "rgb", device, lpips_fn, ssim_window)
+            ora = oracle_error_diagnosis(scenes[s], stride=5)
+            baseline_res[s] = {"train": tr, "test": te}
+            oracle_res[s] = ora
+            print(
+                f"[Baseline] {s:24s} | Train={tr['psnr']:.2f}/{tr['ssim']:.4f}/{tr['lpips']:.4f} "
+                f"| Test={te['psnr']:.2f}/{te['ssim']:.4f}/{te['lpips']:.4f} tErr={te['temporal_diff_err']:.5f}"
+            )
+            print(
+                f"[Oracle  ] {s:24s} | Raw={ora['raw_psnr']:.2f} "
+                f"| +Exp={ora['oracle_exp_psnr']:.2f} ({ora['oracle_exp_psnr']-ora['raw_psnr']:+.2f}) "
+                f"| +IntShift={ora['oracle_shift_psnr']:.2f} ({ora['oracle_shift_psnr']-ora['raw_psnr']:+.2f}) "
+                f"| +Both={ora['oracle_shift_and_exp_psnr']:.2f} ({ora['oracle_shift_and_exp_psnr']-ora['raw_psnr']:+.2f})"
+            )
+        summary["baseline"] = baseline_res
+        summary["oracle_diagnosis"] = oracle_res
+        _flush()
 
-    if args.exp == "baseline":
-        return
-
-    # 2. Core Experiments: Per-Scene, Same-Camera Cross-Scene, All-Scene Cross-Scene
-    if args.exp in ("core", "all"):
-        print("\n========== [2/5] Per-Scene Refiner (strictly train_* only, RGBD) ==========")
-        per_scene_res = {}
+    # 2. Per-Scene 1:1 Refinement (RGBD, strictly train_* only)
+    if "per_scene_rgbd" in summary:
+        print("\n========== [2/6] Skipping Per-Scene (loaded from resume) ==========")
+    else:
+        print("\n========== [2/6] Full-Res 1:1 Per-Scene Refiner (StableGSRefiner, RGBD) ==========")
+        per_res = {}
         for s in ALL_SCENES:
             sc = scenes[s]
             base_te = baseline_res[s]["test"]
             tr_idx = sc.train_indices
             val_idx = [tr_idx[i] for i in range(len(tr_idx)) if i % 7 == 3]
             fit_idx = [tr_idx[i] for i in range(len(tr_idx)) if i % 7 != 3]
-            per_scene_res[s] = {}
+            per_res[s] = {}
             for lmode in ["l1_ssim", "l1_ssim_lpips"]:
                 m, sec = train_refiner(
-                    [(sc, i) for i in fit_idx],
-                    [(sc, i) for i in val_idx],
-                    input_mode="rgbd",
-                    loss_mode=lmode,
-                    width=args.width,
-                    steps=args.steps_per_scene,
-                    batch_size=args.batch_size,
-                    lr=4e-4,
-                    device=device,
-                    lpips_fn=lpips_fn,
-                    ssim_window=ssim_window,
+                    [(sc, i) for i in fit_idx], [(sc, i) for i in val_idx],
+                    input_mode="rgbd", loss_mode=lmode, width=args.width,
+                    steps=args.steps_per_scene, batch_size=args.batch_size, lr=3e-4,
+                    device=device, lpips_fn=lpips_fn, ssim_window=ssim_window,
                 )
-                vis_dir = os.path.join(args.out_dir, "vis", f"per_scene_{lmode}_{s}") if lmode == "l1_ssim_lpips" else None
-                te = evaluate_scene(sc, sc.test_indices, m, "rgbd", device, lpips_fn, ssim_window, save_vis_dir=vis_dir, vis_count=4)
-                per_scene_res[s][lmode] = {"train_sec": sec, "test": te}
+                vis_dir = os.path.join(args.out_dir, "vis_stable", f"per_{lmode}_{s}") if lmode == "l1_ssim_lpips" else None
+                te = evaluate_scene(sc, sc.test_indices, m, "rgbd", device, lpips_fn, ssim_window, save_vis_dir=vis_dir, vis_count=3)
+                per_res[s][lmode] = {"train_sec": sec, "test": te}
                 print(f"[Per-Scene {lmode:13s}] {s:24s} ({sec:4.1f}s) | {_fmt_delta(te, base_te)}")
-        summary["per_scene_rgbd"] = per_scene_res
+        summary["per_scene_rgbd"] = per_res
         _flush()
 
-        print("\n========== [3/5] Cross-Scene Zero-Shot: Same-Camera (FAST-LIVO2) vs All-Camera ==========")
+    # 3. Cross-Scene Same-Camera 1:1 Refinement (FAST-LIVO2 Zero-Shot)
+    fastlivo_scenes = ["cbd_building_01_15k", "retail_street_15k", "retail_street_uncapped"]
+    if "cross_same_cam_rgbd" in summary:
+        print("\n========== [3/6] Skipping Cross-Scene Same-Camera (loaded from resume) ==========")
+    else:
+        print("\n========== [3/6] Full-Res 1:1 Cross-Scene Zero-Shot (Same-Camera FAST-LIVO2) ==========")
         cross_same_res = {}
-        fastlivo_scenes = ["cbd_building_01_15k", "retail_street_15k", "retail_street_uncapped"]
-        same_cache: Dict[Tuple[str, str], Tuple[FastGSRefiner, float]] = {}
+        same_cache: Dict[Tuple[str, str], Tuple[StableGSRefiner, float]] = {}
         for s in fastlivo_scenes:
             sc = scenes[s]
             base_te = baseline_res[s]["test"]
@@ -675,82 +746,86 @@ def main():
                     fit, val = _collect_disjoint_samples(scenes, exclude_group=sc.group, same_domain="fastlivo2")
                     same_cache[ck] = train_refiner(
                         fit, val, input_mode="rgbd", loss_mode=lmode, width=args.width,
-                        steps=args.steps_cross_scene, batch_size=args.batch_size, lr=5e-4,
+                        steps=args.steps_cross_scene, batch_size=args.batch_size, lr=3e-4,
                         device=device, lpips_fn=lpips_fn, ssim_window=ssim_window,
                     )
                 m, sec = same_cache[ck]
-                vis_dir = os.path.join(args.out_dir, "vis", f"cross_samecam_{lmode}_{s}")
-                te = evaluate_scene(sc, sc.test_indices, m, "rgbd", device, lpips_fn, ssim_window, save_vis_dir=vis_dir, vis_count=4)
+                vis_dir = os.path.join(args.out_dir, "vis_stable", f"cross_same_{lmode}_{s}") if lmode == "l1_ssim_lpips" else None
+                te = evaluate_scene(sc, sc.test_indices, m, "rgbd", device, lpips_fn, ssim_window, save_vis_dir=vis_dir, vis_count=3)
                 cross_same_res[s][lmode] = {"train_sec": sec, "test": te}
-                print(f"[Cross-SameCam {lmode:13s}] {s:24s} ({sec:4.1f}s) | {_fmt_delta(te, base_te)}")
+                print(f"[Cross-Same {lmode:13s}] {s:24s} ({sec:4.1f}s) | {_fmt_delta(te, base_te)}")
         summary["cross_same_cam_rgbd"] = cross_same_res
         _flush()
 
-        # All-Camera Leave-One-Scene-Out (including noisy-GT UoSM) to measure cross-camera domain gap
-        cross_all_res = {}
-        all_cache: Dict[Tuple[str, str], Tuple[FastGSRefiner, float]] = {}
-        for s in ALL_SCENES:
-            sc = scenes[s]
-            base_te = baseline_res[s]["test"]
-            cross_all_res[s] = {}
-            for lmode in ["l1_ssim", "l1_ssim_lpips"]:
-                ck = (sc.group, lmode)
-                if ck not in all_cache:
-                    fit, val = _collect_disjoint_samples(scenes, exclude_group=sc.group, same_domain=None)
-                    all_cache[ck] = train_refiner(
-                        fit, val, input_mode="rgbd", loss_mode=lmode, width=args.width,
-                        steps=args.steps_cross_scene, batch_size=args.batch_size, lr=5e-4,
-                        device=device, lpips_fn=lpips_fn, ssim_window=ssim_window,
-                    )
-                m, sec = all_cache[ck]
-                te = evaluate_scene(sc, sc.test_indices, m, "rgbd", device, lpips_fn, ssim_window)
-                cross_all_res[s][lmode] = {"train_sec": sec, "test": te}
-                print(f"[Cross-AllCam  {lmode:13s}] {s:24s} ({sec:4.1f}s) | {_fmt_delta(te, base_te)}")
-        summary["cross_all_cam_rgbd"] = cross_all_res
-        _flush()
-
-    # 4. Input Modality Ablation (Same-Camera Cross-Scene Zero-Shot: rgb vs rgbd vs temporal_rgb vs temporal_rgbd)
-    if args.exp in ("ablation", "all"):
-        print("\n========== [4/5] Input Modality Ablation (Same-Camera Cross-Scene Zero-Shot) ==========")
-        ablation_targets = ["cbd_building_01_15k", "retail_street_uncapped"]
-        ablation_modes = ["rgb", "rgbd", "temporal_rgb", "temporal_rgbd"]
-        ablation_res = {}
-        for s in ablation_targets:
-            sc = scenes[s]
-            base_te = baseline_res[s]["test"]
-            fit, val = _collect_disjoint_samples(scenes, exclude_group=sc.group, same_domain="fastlivo2")
-            ablation_res[s] = {}
-            for imode in ablation_modes:
-                for lmode in ["l1_ssim", "l1_ssim_lpips"]:
-                    key = f"{imode}__{lmode}"
-                    m, sec = train_refiner(
-                        fit, val, input_mode=imode, loss_mode=lmode, width=args.width,
-                        steps=args.steps_cross_scene, batch_size=args.batch_size, lr=5e-4,
-                        device=device, lpips_fn=lpips_fn, ssim_window=ssim_window,
-                    )
-                    vis_dir = os.path.join(args.out_dir, "vis", f"ablation_{key}_{s}") if imode == "temporal_rgbd" else None
-                    te = evaluate_scene(sc, sc.test_indices, m, imode, device, lpips_fn, ssim_window, save_vis_dir=vis_dir, vis_count=4)
-                    ablation_res[s][key] = {"train_sec": sec, "test": te}
-                    print(f"[Ablation] {s:22s} | {key:28s} ({sec:4.1f}s) | {_fmt_delta(te, base_te)}")
-        summary["ablation_same_cam_cross"] = ablation_res
-        _flush()
-
-    # 5. Speed benchmark
-    if args.exp in ("speed", "all"):
-        print("\n========== [5/5] Real-Time Inference Speed Benchmark (640x512) ==========")
-        speed_res = {}
+    # 4. Input Modality Ablation (Full-Res 1:1 Cross-Scene Same-Camera on cbd_building_01_15k & retail_street_uncapped)
+    print("\n========== [4/6] Input Modality Ablation (RGB / RGBD / Temporal RGB / Temporal RGBD) ==========")
+    ablation_res = {}
+    for s in ["cbd_building_01_15k", "retail_street_uncapped"]:
+        sc = scenes[s]
+        base_te = baseline_res[s]["test"]
+        fit, val = _collect_disjoint_samples(scenes, exclude_group=sc.group, same_domain="fastlivo2")
+        ablation_res[s] = {}
         for imode in ["rgb", "rgbd", "temporal_rgb", "temporal_rgbd"]:
-            sp = benchmark_speed(imode, args.width, device, h=512, w=640)
-            speed_res[imode] = sp
-            print(
-                f"[Speed] {imode:14s} | params={sp['params']/1e6:.3f}M | "
-                f"FP32={sp['fp32_ms']:.2f}ms ({sp['fp32_fps']:.0f} FPS) | "
-                f"BF16={sp['bf16_ms']:.2f}ms ({sp['bf16_fps']:.0f} FPS)"
+            m, sec = train_refiner(
+                fit, val, input_mode=imode, loss_mode="l1_ssim_lpips", width=args.width,
+                steps=args.steps_cross_scene, batch_size=args.batch_size, lr=3e-4,
+                device=device, lpips_fn=lpips_fn, ssim_window=ssim_window,
             )
-        summary["speed_640x512"] = speed_res
-        _flush()
+            te = evaluate_scene(sc, sc.test_indices, m, imode, device, lpips_fn, ssim_window)
+            ablation_res[s][imode] = {"train_sec": sec, "test": te}
+            print(f"[Modality {imode:13s}] {s:24s} ({sec:4.1f}s) | {_fmt_delta(te, base_te)}")
+    summary["modality_ablation"] = ablation_res
+    _flush()
 
-    print(f"\n[DONE] Saved full JSON results to {out_json}")
+    # 5. True DLSS 2x Super-Resolution Benchmark (320x256 -> 640x512, Cross-Scene Same-Camera Zero-Shot)
+    print("\n========== [5/6] True DLSS 2x Super-Resolution (320x256 -> 640x512, Zero-Shot) ==========")
+    dlss_res = {}
+    dlss_cache: Dict[Tuple[str, str, str], Tuple[StableGSRefiner, float]] = {}
+    for s in fastlivo_scenes:
+        sc = scenes[s]
+        full_te = baseline_res[s]["test"]
+        bicubic_te = evaluate_scene(sc, sc.test_indices, None, "rgb", device, lpips_fn, ssim_window, lr2x=True)
+        print(
+            f"[DLSS LR2x Bicubic    ] {s:24s}         | "
+            f"PSNR={bicubic_te['psnr']:.2f} (vsFull {bicubic_te['psnr']-full_te['psnr']:+.2f}) "
+            f"SSIM={bicubic_te['ssim']:.4f} (vsFull {bicubic_te['ssim']-full_te['ssim']:+.4f}) "
+            f"LPIPS={bicubic_te['lpips']:.4f} (vsFull {bicubic_te['lpips']-full_te['lpips']:+.4f})"
+        )
+        dlss_res[s] = {"bicubic_lr2x": bicubic_te}
+        for imode, lmode in [("rgb", "l1_ssim_lpips"), ("temporal_rgbd", "l1_ssim_lpips"), ("temporal_rgbd", "l1_ssim")]:
+            ck = (sc.group, imode, lmode)
+            if ck not in dlss_cache:
+                fit, val = _collect_disjoint_samples(scenes, exclude_group=sc.group, same_domain="fastlivo2")
+                dlss_cache[ck] = train_refiner(
+                    fit, val, input_mode=imode, loss_mode=lmode, width=args.width,
+                    steps=args.steps_cross_scene, batch_size=args.batch_size, lr=3e-4,
+                    device=device, lpips_fn=lpips_fn, ssim_window=ssim_window, lr2x=True,
+                )
+            m, sec = dlss_cache[ck]
+            vis_dir = os.path.join(args.out_dir, "vis_stable", f"dlss2x_{imode}_{lmode}_{s}") if imode == "temporal_rgbd" and lmode == "l1_ssim_lpips" else None
+            te = evaluate_scene(sc, sc.test_indices, m, imode, device, lpips_fn, ssim_window, lr2x=True, save_vis_dir=vis_dir, vis_count=3)
+            dlss_res[s][f"{imode}__{lmode}"] = {"train_sec": sec, "test": te}
+            print(
+                f"[DLSS 2x {imode:13s}] {s:24s} ({lmode:13s}) | "
+                f"vsBicubic: {_fmt_delta(te, bicubic_te)} | vsFull: PSNR {te['psnr']-full_te['psnr']:+.2f} LPIPS {te['lpips']-full_te['lpips']:+.4f}"
+            )
+    summary["dlss_2x_sr"] = dlss_res
+    _flush()
+
+    # 6. Real-Time Inference Speed Benchmark (640x512)
+    print("\n========== [6/6] Real-Time Inference Speed Benchmark (StableGSRefiner, 640x512) ==========")
+    speed_res = {}
+    for imode in ["rgb", "rgbd", "temporal_rgb", "temporal_rgbd"]:
+        sp = benchmark_speed(imode, args.width, device, h=512, w=640)
+        speed_res[imode] = sp
+        print(
+            f"[Speed] {imode:14s} | params={sp['params']/1e6:.3f}M | "
+            f"FP32={sp['fp32_ms']:.2f}ms ({sp['fp32_fps']:.0f} FPS) | "
+            f"BF16={sp['bf16_ms']:.2f}ms ({sp['bf16_fps']:.0f} FPS)"
+        )
+    summary["speed_640x512"] = speed_res
+    _flush()
+    print(f"\n[DONE] All results saved to {out_json}")
 
 
 if __name__ == "__main__":

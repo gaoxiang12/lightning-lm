@@ -124,6 +124,16 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
 
     offset_t_lidar_fixed_ = math::VecFromArray<double>(extrinT_);
     offset_R_lidar_fixed_ = math::MatFromArray<double>(extrinR_);
+    {
+        Eigen::JacobiSVD<Mat3d> svd(offset_R_lidar_fixed_, Eigen::ComputeFullU | Eigen::ComputeFullV);
+        Mat3d R_ortho = svd.matrixU() * svd.matrixV().transpose();
+        if (R_ortho.determinant() < 0) {
+            Mat3d U = svd.matrixU();
+            U.col(2) *= -1.0;
+            R_ortho = U * svd.matrixV().transpose();
+        }
+        offset_R_lidar_fixed_ = R_ortho;
+    }
 
     p_imu_->SetExtrinsic(offset_t_lidar_fixed_, offset_R_lidar_fixed_);
     p_imu_->SetGyrCov(Vec3d(gyr_cov, gyr_cov, gyr_cov));
@@ -455,6 +465,21 @@ void LaserMapping::ProcessPointCloud2(const sensor_msgs::msg::PointCloud2::Share
             CloudPtr cloud(new PointCloudType());
             preprocess_->Process(msg, cloud);
 
+            // 兼容 scan-end 打标的 PointCloud2（如 Velodyne 驱动单点偏移为负值 [-100ms, 0ms]）：
+            // 将最小负偏移平摊回 scan 起始时刻，避免 lidar_end_time_ 错位 100ms
+            if (!cloud->points.empty()) {
+                float min_t_ms = cloud->points.front().time;
+                for (const auto &pt : cloud->points) {
+                    if (pt.time < min_t_ms) min_t_ms = pt.time;
+                }
+                if (min_t_ms < -1e-3f) {
+                    for (auto &pt : cloud->points) {
+                        pt.time -= min_t_ms;
+                    }
+                    timestamp += static_cast<double>(min_t_ms) * 1e-3;
+                }
+            }
+
             lidar_buffer_.push_back(cloud);
             time_buffer_.push_back(timestamp);
             last_timestamp_lidar_ = timestamp;
@@ -478,6 +503,21 @@ void LaserMapping::ProcessPointCloud2(const livox_ros_driver2::msg::CustomMsg::S
 
             CloudPtr cloud(new PointCloudType());
             preprocess_->Process(msg, cloud);
+
+            // 兼容 scan-end 打标的 PointCloud2（如 Velodyne 驱动单点偏移为负值 [-100ms, 0ms]）：
+            // 将最小负偏移平摊回 scan 起始时刻，避免 lidar_end_time_ 错位 100ms
+            if (!cloud->points.empty()) {
+                float min_t_ms = cloud->points.front().time;
+                for (const auto &pt : cloud->points) {
+                    if (pt.time < min_t_ms) min_t_ms = pt.time;
+                }
+                if (min_t_ms < -1e-3f) {
+                    for (auto &pt : cloud->points) {
+                        pt.time -= min_t_ms;
+                    }
+                    timestamp += static_cast<double>(min_t_ms) * 1e-3;
+                }
+            }
 
             lidar_buffer_.push_back(cloud);
             time_buffer_.push_back(timestamp);

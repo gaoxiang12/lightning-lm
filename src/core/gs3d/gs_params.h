@@ -73,6 +73,12 @@ struct GSParams {
     bool ndt_add_completion_free_gs = true;
     double ndt_completion_max_depth = 35.0;
     int offline_total_iters = 5000;
+    double offline_min_passes_per_view = 55.0;   // <= 0: disable auto-scaling; > 0: guarantee at least K passes/view
+    int offline_max_total_iters = 150000;        // <= 0: unlimited ceiling on total view renders
+    int offline_batch_size = 2;                  // multi-view gradient accumulation per optimizer step (>= 1)
+    double offline_spatial_block_size = 35.0;    // XY spatial block size (m) for coherent multi-view batches (<= 0: off)
+    double offline_hard_view_ratio = 0.25;       // fraction of views drawn from spatial+grad+online-loss importance sampler
+    int offline_eval_interval = 0;               // 0: auto ~10 telemetry checkpoints; < 0: disable curve eval
     double offline_global_map_res = 0.05;
     int offline_max_gaussians = 0;  // <= 0: unlimited (no hard ceiling; governed naturally by ADC gradient & pruning)
     bool refine_extrinsic = true;
@@ -145,6 +151,14 @@ struct GSParams {
         if (gs["ndt_add_completion_free_gs"]) ndt_add_completion_free_gs = gs["ndt_add_completion_free_gs"].as<bool>();
         if (gs["ndt_completion_max_depth"]) ndt_completion_max_depth = gs["ndt_completion_max_depth"].as<double>();
         if (gs["offline_total_iters"]) offline_total_iters = gs["offline_total_iters"].as<int>();
+        if (gs["offline_min_passes_per_view"])
+            offline_min_passes_per_view = gs["offline_min_passes_per_view"].as<double>();
+        if (gs["offline_max_total_iters"]) offline_max_total_iters = gs["offline_max_total_iters"].as<int>();
+        if (gs["offline_batch_size"]) offline_batch_size = gs["offline_batch_size"].as<int>();
+        if (gs["offline_spatial_block_size"])
+            offline_spatial_block_size = gs["offline_spatial_block_size"].as<double>();
+        if (gs["offline_hard_view_ratio"]) offline_hard_view_ratio = gs["offline_hard_view_ratio"].as<double>();
+        if (gs["offline_eval_interval"]) offline_eval_interval = gs["offline_eval_interval"].as<int>();
         if (gs["offline_global_map_res"]) offline_global_map_res = gs["offline_global_map_res"].as<double>();
         if (gs["offline_max_gaussians"]) offline_max_gaussians = gs["offline_max_gaussians"].as<int>();
         if (gs["refine_extrinsic"]) refine_extrinsic = gs["refine_extrinsic"].as<bool>();

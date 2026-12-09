@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <iomanip>
@@ -219,6 +220,12 @@ GaussianModel::GaussianModel(const lightning::gs3d::GSParams& prm) {
     skybox_radius_ = prm.skybox_radius;
 
     offline_max_gaussians_ = prm.offline_max_gaussians;
+    offline_min_passes_per_view_ = prm.offline_min_passes_per_view;
+    offline_max_total_iters_ = prm.offline_max_total_iters;
+    offline_batch_size_ = std::max(1, prm.offline_batch_size);
+    offline_spatial_block_size_ = prm.offline_spatial_block_size;
+    offline_hard_view_ratio_ = std::clamp(prm.offline_hard_view_ratio, 0.0, 0.8);
+    offline_eval_interval_ = prm.offline_eval_interval;
     refine_extrinsic_ = prm.refine_extrinsic;
     refine_cam_poses_ = prm.refine_cam_poses;
     extrinsic_lr_ = prm.extrinsic_lr;
@@ -484,13 +491,21 @@ void GaussianModel::initializeFromNDT(const lightning::gs3d::NDTAnchorMap& ndt_m
     anchor_bound_ = torch::from_blob(h_bound.data(), {K_eff, 3}, torch::kFloat32).to(torch::kCUDA);
     anchor_type_ = torch::from_blob(h_type.data(), {K_eff}, torch::kInt8).to(torch::kCUDA);
 
-    // 2. 初始化子高斯局部参数
-    std::vector<int64_t> h_parent(N, -1);
-    std::vector<float> h_xyz(N * 3, 0.0f);
-    std::vector<float> h_color(N * 3, 0.0f);
-    std::vector<float> h_scale(N * 3, 0.0f);
-    std::vector<float> h_rot(N * 4, 0.0f);
-    std::vector<float> h_opac(N, 0.5f);
+    // 2. 初始化子高斯局部参数（若配置 skybox_points_num_ > 0，额外在远景上半球生成天空穹顶 Free 高斯，tag = -2）
+    const int64_t N_sky = (skybox_points_num_ > 0 && skybox_radius_ > 10) ? static_cast<int64_t>(skybox_points_num_) : 0;
+    const int64_t N_tot = N + N_sky;
+    std::vector<int64_t> h_parent(N_tot, -1);
+    std::vector<float> h_xyz(N_tot * 3, 0.0f);
+    std::vector<float> h_color(N_tot * 3, 0.0f);
+    std::vector<float> h_scale(N_tot * 3, 0.0f);
+    std::vector<float> h_rot(N_tot * 4, 0.0f);
+    std::vector<float> h_opac(N_tot, 0.5f);
+
+    Eigen::Vector3d scene_center = Eigen::Vector3d::Zero();
+    if (K > 0) {
+        for (int64_t k = 0; k < K; ++k) scene_center += anchors[k].mu;
+        scene_center /= static_cast<double>(K);
+    }
 
     for (int64_t i = 0; i < N; ++i) {
         const auto& g = init_gs[i];
@@ -522,22 +537,58 @@ void GaussianModel::initializeFromNDT(const lightning::gs3d::NDTAnchorMap& ndt_m
         h_opac[i] = std::clamp(g.opacity, 0.01f, 0.99f);
     }
 
-    parent_ndt_idx_ = torch::from_blob(h_parent.data(), {N}, torch::kInt64).to(torch::kCUDA);
+    if (N_sky > 0) {
+        // Fibonacci 上半球天空穹顶（z_dir in [-0.15, 1.0]），覆盖户外开阔天空与地平线远景，parent_ndt_idx = -2（免分裂、免裁剪）
+        const double R_sky = static_cast<double>(skybox_radius_);
+        const double z_min = -0.15;
+        const double golden_angle = M_PI * (3.0 - std::sqrt(5.0));
+        // 球冠表面积 = 2*pi*R^2*(1 - z_min)，每个高斯覆盖面积 ~ area / N_sky
+        const double sky_s = std::clamp(1.65 * R_sky * std::sqrt(2.0 * (1.0 - z_min) / static_cast<double>(N_sky)),
+                                        1.0, 40.0);
+        const float log_sky_s = std::log(static_cast<float>(sky_s));
+        for (int64_t j = 0; j < N_sky; ++j) {
+            int64_t i = N + j;
+            double frac = (static_cast<double>(j) + 0.5) / static_cast<double>(N_sky);
+            double z_dir = z_min + (1.0 - z_min) * frac;
+            double r_xy = std::sqrt(std::max(0.0, 1.0 - z_dir * z_dir));
+            double theta = golden_angle * static_cast<double>(j);
+            double px = scene_center.x() + R_sky * r_xy * std::cos(theta);
+            double py = scene_center.y() + R_sky * r_xy * std::sin(theta);
+            double pz = scene_center.z() + R_sky * z_dir;
 
-    auto colors_gpu = torch::from_blob(h_color.data(), {N, 3}, torch::kFloat32).to(torch::kCUDA);
+            h_parent[i] = -2;
+            h_xyz[3 * i + 0] = static_cast<float>(px);
+            h_xyz[3 * i + 1] = static_cast<float>(py);
+            h_xyz[3 * i + 2] = static_cast<float>(pz);
+            h_color[3 * i + 0] = 0.68f;
+            h_color[3 * i + 1] = 0.76f;
+            h_color[3 * i + 2] = 0.86f;
+            h_scale[3 * i + 0] = log_sky_s;
+            h_scale[3 * i + 1] = log_sky_s;
+            h_scale[3 * i + 2] = log_sky_s;
+            h_rot[4 * i + 0] = 1.0f;
+            h_opac[i] = 0.92f;
+        }
+        LOG(INFO) << "[GS3D] Added outdoor sky dome: " << N_sky << " Gaussians at R=" << R_sky
+                  << "m (scale=" << sky_s << "m, center=" << scene_center.transpose() << ")";
+    }
+
+    parent_ndt_idx_ = torch::from_blob(h_parent.data(), {N_tot}, torch::kInt64).to(torch::kCUDA);
+
+    auto colors_gpu = torch::from_blob(h_color.data(), {N_tot, 3}, torch::kFloat32).to(torch::kCUDA);
     auto fused_color = RGB2SH(colors_gpu);
     int deg_2 = (sh_degree_ + 1) * (sh_degree_ + 1);
 
-    this->xyz_ = torch::from_blob(h_xyz.data(), {N, 3}, torch::kFloat32).to(torch::kCUDA).requires_grad_();
+    this->xyz_ = torch::from_blob(h_xyz.data(), {N_tot, 3}, torch::kFloat32).to(torch::kCUDA).requires_grad_();
     this->features_dc_ = fused_color.unsqueeze(1).contiguous().requires_grad_();
     this->features_rest_ =
-        torch::zeros({N, deg_2 - 1, 3}, torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA))
+        torch::zeros({N_tot, deg_2 - 1, 3}, torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA))
             .requires_grad_();
     this->scaling_ =
-        torch::from_blob(h_scale.data(), {N, 3}, torch::kFloat32).to(torch::kCUDA).requires_grad_();
+        torch::from_blob(h_scale.data(), {N_tot, 3}, torch::kFloat32).to(torch::kCUDA).requires_grad_();
     this->rotation_ =
-        torch::from_blob(h_rot.data(), {N, 4}, torch::kFloat32).to(torch::kCUDA).requires_grad_();
-    auto opac_gpu = torch::from_blob(h_opac.data(), {N, 1}, torch::kFloat32).to(torch::kCUDA);
+        torch::from_blob(h_rot.data(), {N_tot, 4}, torch::kFloat32).to(torch::kCUDA).requires_grad_();
+    auto opac_gpu = torch::from_blob(h_opac.data(), {N_tot, 1}, torch::kFloat32).to(torch::kCUDA);
     this->opacity_ = general_utils::inverse_sigmoid(opac_gpu).requires_grad_();
     if (apply_exposure_) {
         torch::Tensor exposure = torch::eye(3, torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA));
@@ -546,12 +597,12 @@ void GaussianModel::initializeFromNDT(const lightning::gs3d::NDTAnchorMap& ndt_m
         this->exposure_ = exposure.requires_grad_();
     }
 
-    parent_kf_ids_.assign(static_cast<size_t>(N), 0UL);
-    skybox_points_num_ = 0;
+    parent_kf_ids_.assign(static_cast<size_t>(N_tot), 0UL);
+    skybox_points_num_ = 0;  // 天空穹顶已用 parent_ndt_idx = -2 统一管理并完整导出到 PLY
 
     GAUSSIAN_MODEL_TENSORS_TO_VEC
-    LOG(INFO) << "[GS3D] GaussianModel initialized in NDT-Anchored mode: K=" << K << " anchors, N=" << N
-              << " sub-Gaussians.";
+    LOG(INFO) << "[GS3D] GaussianModel initialized in NDT-Anchored mode: K=" << K << " anchors, N=" << N_tot
+              << " sub-Gaussians (incl. " << N_sky << " sky dome).";
 }
 
 void GaussianModel::saveMap(const std::string& result_path) {
@@ -782,10 +833,10 @@ void GaussianModel::densifyAndPruneNDT(const torch::Tensor& avg_grad, float grad
     if (has_round_cap) room = std::min(room, max_add_per_round);
 
     if (room > 0) {
-        // Natural geometric stopping guard: don't infinitely split sub-2mm noise dust
+        // Natural geometric stopping guard: don't infinitely split sub-2mm noise dust; never split sky dome (-2)
         auto cur_scales = torch::exp(scaling_.detach());
         auto cur_max_tan = torch::maximum(cur_scales.select(1, 0), cur_scales.select(1, 1));
-        auto eligible = (avg_grad >= grad_thresh) & (cur_max_tan > 0.002f);
+        auto eligible = (avg_grad >= grad_thresh) & (cur_max_tan > 0.002f) & (parent_ndt_idx_ != -2);
         auto cand_idx = torch::nonzero(eligible).squeeze(1);
         int64_t n_cand = cand_idx.size(0);
         if (n_cand > 0) {
@@ -801,13 +852,17 @@ void GaussianModel::densifyAndPruneNDT(const torch::Tensor& avg_grad, float grad
             auto is_planar = (new_parent >= 0) & (anchor_type_.index_select(0, safe_p) == 0);
 
             auto base_xyz = xyz_.detach().index_select(0, cand_idx);
-            auto jitter = torch::randn_like(base_xyz) * 0.020f;
+            auto rnd = torch::randn_like(base_xyz);
+            auto jitter = rnd * 0.025f;
             // Planar children split strictly inside tangent plane (zero normal jitter)
             jitter.select(1, 2) = torch::where(is_planar, torch::zeros_like(jitter.select(1, 2)), jitter.select(1, 2));
             auto new_xyz = (base_xyz + jitter).clamp(-3.2f, 3.2f);
-            // Free Gaussians are in world coords, don't clamp them to [-3.2, 3.2]
+            // Free Gaussians (-1) are in world coords: scale split offset proportionally to physical Gaussian scale
+            // so coarse 10-35cm blind-zone blobs separate cleanly into sharp building/foliage edges!
             auto is_free = (new_parent < 0).unsqueeze(1);
-            new_xyz = torch::where(is_free, base_xyz + jitter * 0.8f, new_xyz);
+            auto cand_scales = cur_scales.index_select(0, cand_idx).clamp(0.015f, 0.35f);
+            auto free_xyz = base_xyz + rnd * cand_scales * 0.35f;
+            new_xyz = torch::where(is_free, free_xyz, new_xyz);
 
             const float shrink = std::log(1.5f);
             auto base_scale = scaling_.detach().index_select(0, cand_idx);
@@ -840,9 +895,9 @@ void GaussianModel::densifyAndPruneNDT(const torch::Tensor& avg_grad, float grad
         }
     }
 
-    // 2. Prune dead transparent Gaussians
+    // 2. Prune dead transparent Gaussians (protect sky dome parent_ndt_idx == -2)
     auto opac_val = torch::sigmoid(opacity_.detach()).squeeze(1);
-    auto keep_mask = opac_val >= min_opacity;
+    auto keep_mask = (opac_val >= min_opacity) | (parent_ndt_idx_ == -2);
     int64_t kept = keep_mask.sum().item<int64_t>();
     int64_t pruned = xyz_.size(0) - kept;
     if (pruned > 0 && kept > 1000) {
@@ -1040,19 +1095,37 @@ double optimize(const std::shared_ptr<Dataset>& dataset, std::shared_ptr<Gaussia
     return updated_num / static_cast<double>(opt_list.size());
 }
 
-void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr<GaussianModel>& pc, int total_iters) {
+void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr<GaussianModel>& pc, int total_iters,
+                        const std::string& save_path) {
     const int n_cams = static_cast<int>(dataset->train_cameras_.size());
     if (n_cams == 0 || total_iters <= 0) return;
 
+    const auto t_opt_begin = std::chrono::steady_clock::now();
     auto gpu_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
     torch::Tensor bg = pc->white_background_ ? torch::ones({3}, gpu_f32) : torch::zeros({3}, gpu_f32);
 
-    // Preload training images & depths to GPU when total footprint fits within min(2 GiB, 25% free VRAM)
+    // -------------------------------------------------------------------------
+    // 1. Adaptive Large-Scale View-Render Budget & Multi-View Mini-Batch Setup
+    // -------------------------------------------------------------------------
+    int target_views = total_iters;
+    if (pc->offline_min_passes_per_view_ > 0.0) {
+        const int min_views = static_cast<int>(std::ceil(static_cast<double>(n_cams) * pc->offline_min_passes_per_view_));
+        target_views = std::max(target_views, min_views);
+    }
+    if (pc->offline_max_total_iters_ > 0) {
+        target_views = std::min(target_views, pc->offline_max_total_iters_);
+    }
+    const int batch_size = std::clamp(pc->offline_batch_size_, 1, std::max(1, std::min(16, n_cams)));
+    const int total_steps = std::max(1, (target_views + batch_size - 1) / batch_size);
+    const int actual_target_views = total_steps * batch_size;
+    const double lr_scale = std::sqrt(static_cast<double>(batch_size));
+
+    // Preload training images & depths to GPU when total footprint fits within min(8 GiB, 25% free VRAM)
     int64_t total_cache_bytes = 0;
     for (const auto& cam : dataset->train_cameras_) {
         total_cache_bytes += cam->original_image_.nbytes() + cam->original_depth_.nbytes();
     }
-    int64_t max_gpu_cache_bytes = 2LL * 1024 * 1024 * 1024;
+    int64_t max_gpu_cache_bytes = 8LL * 1024 * 1024 * 1024;
     size_t free_vram = 0, total_vram = 0;
     if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess) {
         max_gpu_cache_bytes = std::min(max_gpu_cache_bytes, static_cast<int64_t>(free_vram / 4));
@@ -1069,11 +1142,18 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
         }
         LOG(INFO) << "[GS3D-NDT] Preloaded " << n_cams << " training views to GPU ("
                   << (static_cast<double>(total_cache_bytes) / (1024.0 * 1024.0)) << " MB)";
+    } else {
+        LOG(INFO) << "[GS3D-NDT] Streaming " << n_cams << " training views from pinned CPU RAM ("
+                  << (static_cast<double>(total_cache_bytes) / (1024.0 * 1024.0)) << " MB > GPU cache cap "
+                  << (static_cast<double>(max_gpu_cache_bytes) / (1024.0 * 1024.0)) << " MB)";
     }
 
+    // -------------------------------------------------------------------------
+    // 2. Spatial Trajectory Density + Texture/Gradient Prior + Spatial Blocking
+    // -------------------------------------------------------------------------
     std::mt19937 gen(42);
-    // Texture/gradient-aware view sampling: prevents dark/featureless corridor frames from starving bright textured views
     std::vector<double> view_grads(n_cams, 1.0);
+    std::vector<double> view_lumas(n_cams, 0.5);
     {
         torch::NoGradGuard no_grad;
         for (int i = 0; i < n_cams; ++i) {
@@ -1082,46 +1162,247 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
                       img.index({torch::indexing::Slice(), torch::indexing::Slice(), torch::indexing::Slice(0, -1)});
             auto gy = img.index({torch::indexing::Slice(), torch::indexing::Slice(1, torch::indexing::None), torch::indexing::Slice()}) -
                       img.index({torch::indexing::Slice(), torch::indexing::Slice(0, -1), torch::indexing::Slice()});
-            // Combine mean gradient and bright-pixel variance so high-ISO dark noise doesn't masquerade as bright texture
             auto luma = img.mean();
             double g_val = 0.5 * (gx.abs().mean().item<double>() + gy.abs().mean().item<double>());
             double l_val = luma.item<double>();
+            view_lumas[i] = l_val;
             view_grads[i] = g_val * std::sqrt(std::max(0.02, l_val));
         }
     }
     std::vector<double> sorted_grads = view_grads;
     std::sort(sorted_grads.begin(), sorted_grads.end());
     const double med_grad = std::max(1e-6, sorted_grads[n_cams / 2]);
-    std::vector<double> view_weights(n_cams, 1.0);
+    std::vector<double> grad_weights(n_cams, 1.0);
+    for (int i = 0; i < n_cams; ++i) {
+        double lo_w = (view_lumas[i] > 0.15) ? 0.70 : 0.35;
+        double hi_w = (view_lumas[i] > 0.15) ? 1.60 : 3.00;
+        grad_weights[i] = std::clamp(view_grads[i] / med_grad, lo_w, hi_w);
+    }
+
+    // Compute camera world centers & forward directions for spatial density & block partitioning
+    std::vector<Eigen::Vector3d> cam_pos(n_cams, Eigen::Vector3d::Zero());
+    std::vector<Eigen::Vector3d> cam_fwd(n_cams, Eigen::Vector3d::UnitZ());
+    for (int i = 0; i < n_cams; ++i) {
+        const auto& cam = dataset->train_cameras_[i];
+        Eigen::Matrix3d R_wc = cam->R_cw_.transpose();
+        cam_pos[i] = -R_wc * cam->t_cw_;
+        cam_fwd[i] = R_wc.col(2).normalized();
+    }
+
+    // Inverse local trajectory density weight: boosts sparse fast-moving segments, down-weights stationary clusters
+    std::vector<double> spatial_weights(n_cams, 1.0);
+    if (n_cams >= 6) {
+        const int k_nn = std::min(4, n_cams - 1);
+        std::vector<double> local_spacing(n_cams, 1.0);
+        const int stride_j = (n_cams > 4000) ? std::max(1, n_cams / 2000) : 1;
+        for (int i = 0; i < n_cams; ++i) {
+            std::array<double, 4> best_d = {1e9, 1e9, 1e9, 1e9};
+            auto consider = [&](int j) {
+                if (j == i) return;
+                double dp = (cam_pos[i] - cam_pos[j]).norm();
+                double cos_a = std::clamp(cam_fwd[i].dot(cam_fwd[j]), -1.0, 1.0);
+                double d_pose = dp + 1.5 * (1.0 - cos_a);
+                if (d_pose < best_d[k_nn - 1]) {
+                    best_d[k_nn - 1] = d_pose;
+                    for (int m = k_nn - 1; m > 0 && best_d[m] < best_d[m - 1]; --m) {
+                        std::swap(best_d[m], best_d[m - 1]);
+                    }
+                }
+            };
+            if (stride_j == 1) {
+                for (int j = 0; j < n_cams; ++j) consider(j);
+            } else {
+                const int win = 200;
+                for (int j = std::max(0, i - win); j <= std::min(n_cams - 1, i + win); ++j) consider(j);
+                for (int j = 0; j < n_cams; j += stride_j) consider(j);
+            }
+            double sum_d = 0.0;
+            for (int m = 0; m < k_nn; ++m) sum_d += best_d[m];
+            local_spacing[i] = sum_d / static_cast<double>(k_nn);
+        }
+        std::vector<double> sorted_sp = local_spacing;
+        std::sort(sorted_sp.begin(), sorted_sp.end());
+        const double med_sp = std::max(1e-4, sorted_sp[n_cams / 2]);
+        for (int i = 0; i < n_cams; ++i) {
+            spatial_weights[i] = std::clamp(local_spacing[i] / med_sp, 0.50, 2.00);
+        }
+    }
+
+    std::vector<double> prior_weights(n_cams, 1.0);
     double min_w = 1e9, max_w = 0.0;
     for (int i = 0; i < n_cams; ++i) {
-        view_weights[i] = std::clamp(view_grads[i] / med_grad, 0.35, 3.0);
-        min_w = std::min(min_w, view_weights[i]);
-        max_w = std::max(max_w, view_weights[i]);
+        prior_weights[i] = std::clamp(grad_weights[i] * spatial_weights[i], 0.40, 2.50);
+        min_w = std::min(min_w, prior_weights[i]);
+        max_w = std::max(max_w, prior_weights[i]);
     }
-    std::discrete_distribution<int> view_dist(view_weights.begin(), view_weights.end());
-    LOG(INFO) << "[GS3D-NDT] Gradient-aware view sampling initialized (weight range [" << std::fixed
-              << std::setprecision(2) << min_w << ", " << max_w << "])";
 
+    // Partition training cameras into XY spatial blocks so multi-view batches share frustum overlap on large scenes
+    std::vector<std::vector<int>> spatial_blocks;
+    std::vector<int> cam_to_block(n_cams, 0);
+    if (pc->offline_spatial_block_size_ > 0.0 && n_cams >= 16) {
+        const double bsz = pc->offline_spatial_block_size_;
+        std::unordered_map<int64_t, int> key_to_blk;
+        for (int i = 0; i < n_cams; ++i) {
+            int64_t gx = static_cast<int64_t>(std::floor(cam_pos[i].x() / bsz));
+            int64_t gy = static_cast<int64_t>(std::floor(cam_pos[i].y() / bsz));
+            int64_t key = (gx << 32) ^ (gy & 0xffffffffLL);
+            auto it = key_to_blk.find(key);
+            if (it == key_to_blk.end()) {
+                int bid = static_cast<int>(spatial_blocks.size());
+                key_to_blk[key] = bid;
+                spatial_blocks.push_back({i});
+            } else {
+                spatial_blocks[it->second].push_back(i);
+            }
+        }
+        // Merge tiny boundary blocks (< max(8, batch_size*2)) into spatially nearest neighbor block
+        const size_t min_blk_sz = static_cast<size_t>(std::max(8, batch_size * 2));
+        while (spatial_blocks.size() > 1) {
+            int small_idx = -1;
+            size_t small_sz = min_blk_sz;
+            for (size_t b = 0; b < spatial_blocks.size(); ++b) {
+                if (spatial_blocks[b].size() < small_sz) {
+                    small_sz = spatial_blocks[b].size();
+                    small_idx = static_cast<int>(b);
+                }
+            }
+            if (small_idx < 0) break;
+            Eigen::Vector2d c_small = Eigen::Vector2d::Zero();
+            for (int ci : spatial_blocks[small_idx]) c_small += cam_pos[ci].head<2>();
+            c_small /= static_cast<double>(spatial_blocks[small_idx].size());
+
+            int best_nb = -1;
+            double best_dist = 1e18;
+            for (size_t b = 0; b < spatial_blocks.size(); ++b) {
+                if (static_cast<int>(b) == small_idx) continue;
+                Eigen::Vector2d c_b = Eigen::Vector2d::Zero();
+                for (int ci : spatial_blocks[b]) c_b += cam_pos[ci].head<2>();
+                c_b /= static_cast<double>(spatial_blocks[b].size());
+                double d = (c_b - c_small).norm();
+                if (d < best_dist) {
+                    best_dist = d;
+                    best_nb = static_cast<int>(b);
+                }
+            }
+            if (best_nb < 0) break;
+            spatial_blocks[best_nb].insert(spatial_blocks[best_nb].end(), spatial_blocks[small_idx].begin(),
+                                           spatial_blocks[small_idx].end());
+            spatial_blocks.erase(spatial_blocks.begin() + small_idx);
+        }
+        for (size_t b = 0; b < spatial_blocks.size(); ++b) {
+            for (int ci : spatial_blocks[b]) cam_to_block[ci] = static_cast<int>(b);
+        }
+    } else {
+        spatial_blocks.resize(1);
+        spatial_blocks[0].resize(n_cams);
+        std::iota(spatial_blocks[0].begin(), spatial_blocks[0].end(), 0);
+    }
+
+    size_t min_blk = n_cams, max_blk = 0;
+    for (const auto& blk : spatial_blocks) {
+        min_blk = std::min(min_blk, blk.size());
+        max_blk = std::max(max_blk, blk.size());
+    }
+    LOG(INFO) << "[GS3D-NDT] Large-scale sampler: " << spatial_blocks.size() << " spatial block(s) (size ["
+              << min_blk << ", " << max_blk << "], block_size=" << pc->offline_spatial_block_size_
+              << "m), prior weight range [" << std::fixed << std::setprecision(2) << min_w << ", " << max_w
+              << "], hard_view_ratio=" << pc->offline_hard_view_ratio_;
+
+    // Stratified epoch-shuffled queue + online loss-aware hard-view importance sampler
+    std::vector<int> epoch_queue;
+    epoch_queue.reserve(n_cams);
+    size_t queue_pos = 0;
+    int epoch_idx = 0;
+    std::vector<double> view_ema_loss(n_cams, -1.0);
+    std::vector<double> active_hard_weights = prior_weights;
+    std::discrete_distribution<int> hard_dist(active_hard_weights.begin(), active_hard_weights.end());
+    std::uniform_real_distribution<double> uni01(0.0, 1.0);
+
+    auto refill_epoch_queue = [&]() {
+        epoch_queue.clear();
+        // Every 4th epoch (including epoch 0): global shuffle for cross-block & global calibration sync.
+        // Other epochs: block-coherent shuffle so multi-view batches observe overlapping 3D geometry.
+        if (spatial_blocks.size() <= 1 || (epoch_idx % 4 == 0)) {
+            epoch_queue.resize(n_cams);
+            std::iota(epoch_queue.begin(), epoch_queue.end(), 0);
+            std::shuffle(epoch_queue.begin(), epoch_queue.end(), gen);
+        } else {
+            std::vector<int> blk_order(spatial_blocks.size());
+            std::iota(blk_order.begin(), blk_order.end(), 0);
+            std::shuffle(blk_order.begin(), blk_order.end(), gen);
+            for (int b : blk_order) {
+                std::vector<int> local_v = spatial_blocks[b];
+                std::shuffle(local_v.begin(), local_v.end(), gen);
+                epoch_queue.insert(epoch_queue.end(), local_v.begin(), local_v.end());
+            }
+        }
+        queue_pos = 0;
+
+        // Refresh online loss-aware hard-view weights once per epoch (zero per-iter overhead)
+        std::vector<double> observed_losses;
+        observed_losses.reserve(n_cams);
+        for (int i = 0; i < n_cams; ++i) {
+            if (view_ema_loss[i] > 0.0) observed_losses.push_back(view_ema_loss[i]);
+        }
+        if (observed_losses.size() >= static_cast<size_t>(std::max(1, n_cams / 2))) {
+            std::sort(observed_losses.begin(), observed_losses.end());
+            const double med_l = std::max(1e-5, observed_losses[observed_losses.size() / 2]);
+            for (int i = 0; i < n_cams; ++i) {
+                double l_ratio = (view_ema_loss[i] > 0.0) ? std::clamp(view_ema_loss[i] / med_l, 0.50, 3.00) : 1.0;
+                active_hard_weights[i] = prior_weights[i] * std::pow(l_ratio, 0.75);
+            }
+            hard_dist = std::discrete_distribution<int>(active_hard_weights.begin(), active_hard_weights.end());
+        }
+        ++epoch_idx;
+    };
+    refill_epoch_queue();
+
+    // -------------------------------------------------------------------------
+    // 3. View-Count Scaled Schedule (invariant to n_cams and batch_size)
+    // -------------------------------------------------------------------------
     const float lambda_dssim = static_cast<float>(pc->lambda_dssim_);
     const float lambda_depth_init = static_cast<float>(pc->lambda_depth_);
     constexpr float kHuberDelta = 0.25f;
     constexpr float kLambdaFlat = 0.012f;
     constexpr float kBetaEdge = 0.8f;
     constexpr float kLambdaGrad = 0.05f;
-    const int kDensifyStart = 500;
-    const int kDensifyInterval = 500;
-    const int kDensifyUntil = std::min(total_iters / 2, 7500);
+
+    // ADC interval = ~2 full passes through the scene (never truncated below n_cams on large maps!)
+    const int kDensifyIntervalViews =
+        std::clamp(n_cams * 2, 500, std::max(1000, actual_target_views / 10));
+    const int kDensifyStartViews = std::max(500, kDensifyIntervalViews);
+    const int kDensifyUntilViews = static_cast<int>(actual_target_views * 0.65);
+    int next_densify_views = kDensifyStartViews;
+
     const int64_t kMaxGaussians = static_cast<int64_t>(pc->offline_max_gaussians_);  // <= 0: unlimited
-    const int64_t kMaxAddPerRound = (kMaxGaussians > 0) ? 50000 : 0;  // 0: unlimited per round
-    constexpr float kGradThresh = 0.00020f;
+    const int64_t kMaxAddPerRound = (kMaxGaussians > 0) ? 50000 : 0;                 // 0: unlimited per round
+    constexpr float kGradThresh = 0.00017f;
     constexpr float kMinOpacity = 0.005f;
 
+    const int kExtWarmupViews =
+        std::clamp(static_cast<int>(std::ceil(n_cams * 1.5)), 300, std::max(300, actual_target_views / 15));
+    const int kFramePoseWarmupViews =
+        std::clamp(n_cams * 4, 1000, std::max(1000, actual_target_views / 8));
+    const int kExpWarmupViews =
+        std::clamp(n_cams * 4, 1000, std::max(1000, actual_target_views / 8));
+
+    LOG(INFO) << "[GS3D-NDT] Schedule: target_views=" << actual_target_views << " (" << std::fixed
+              << std::setprecision(1) << (static_cast<double>(actual_target_views) / std::max(1, n_cams))
+              << " passes/view, batch_size=" << batch_size << ", steps=" << total_steps << ", lr_scale="
+              << std::setprecision(2) << lr_scale << "), ADC=[" << kDensifyStartViews << ", " << kDensifyUntilViews
+              << "] every " << kDensifyIntervalViews << " views, warmup(ext/fp/exp)=" << kExtWarmupViews << "/"
+              << kFramePoseWarmupViews << "/" << kExpWarmupViews << ", max_gs=" << kMaxGaussians;
+
     const int target_sh_degree = pc->sh_degree_;
-    const double lr_pos_init = pc->position_lr_;
-    const double lr_pos_final = pc->position_lr_ * 0.10;
-    const double lr_scale_init = pc->scaling_lr_;
-    const double lr_scale_final = pc->scaling_lr_ * 0.30;
+    const double lr_pos_init = pc->position_lr_ * lr_scale;
+    const double lr_pos_final = pc->position_lr_ * 0.10 * lr_scale;
+    const double lr_scale_init = pc->scaling_lr_ * lr_scale;
+    const double lr_scale_final = pc->scaling_lr_ * 0.30 * lr_scale;
+    // Scale non-decayed Gaussian param groups consistently with batch_size (restored at exit)
+    pc->sparse_optimizer_->param_groups()[1].options().set_lr(pc->feature_lr_ * lr_scale);
+    pc->sparse_optimizer_->param_groups()[2].options().set_lr((pc->feature_lr_ / 20.0) * lr_scale);
+    pc->sparse_optimizer_->param_groups()[3].options().set_lr(pc->opacity_lr_ * lr_scale);
+    pc->sparse_optimizer_->param_groups()[5].options().set_lr(pc->rotation_lr_ * lr_scale);
 
     // Preload camera instantaneous 6D twists [M, 6] on GPU for global 1-DoF time-offset calibration
     std::vector<float> h_twists(n_cams * 6, 0.0f);
@@ -1131,21 +1412,24 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
     }
     torch::Tensor cam_twists_gpu = torch::from_blob(h_twists.data(), {n_cams, 6}, torch::kFloat32).clone().cuda();
 
-    // 1. Per-Frame Affine Exposure [M, 3, 4] initialized to [I_3 | 0], regularized to canonical identity
-    torch::Tensor per_frame_exp;
-    torch::Tensor eye_3x4 =
-        torch::cat({torch::eye(3, torch::kFloat32), torch::zeros({3, 1}, torch::kFloat32)}, 1).cuda();
-    std::unique_ptr<torch::optim::Adam> per_frame_exp_opt;
-    if (pc->apply_exposure_) {
-        per_frame_exp = eye_3x4.unsqueeze(0).repeat({n_cams, 1, 1}).clone().requires_grad_();
-        per_frame_exp_opt =
-            std::make_unique<torch::optim::Adam>(std::vector<torch::Tensor>{per_frame_exp}, pc->exposure_lr_);
+    std::vector<double> train_timestamps(n_cams, 0.0);
+    for (int i = 0; i < n_cams; ++i) {
+        train_timestamps[i] = dataset->train_cameras_[i]->timestamp_;
     }
 
-    // 2. Locked-NDT Global Spatio-Temporal Calibration Refinement (only 7 global physical params):
-    //    - ext_delta_6d [6]: shared global LiDAR-camera extrinsic delta
-    //    - dt_img [1]: shared global camera-IMU time offset delta (s)
-    //    - frame_delta_6d [M, 6]: optional per-frame residual (disabled by default)
+    // 1. Per-Frame Affine Exposure [M, 3, 4] initialized to [I_3 | 0], regularized to canonical identity
+    torch::Tensor per_frame_exp;
+    torch::Tensor exp_m, exp_v, exp_step;
+    torch::Tensor eye_3x4 =
+        torch::cat({torch::eye(3, torch::kFloat32), torch::zeros({3, 1}, torch::kFloat32)}, 1).cuda();
+    if (pc->apply_exposure_) {
+        per_frame_exp = eye_3x4.unsqueeze(0).repeat({n_cams, 1, 1}).clone().requires_grad_();
+        exp_m = torch::zeros_like(per_frame_exp);
+        exp_v = torch::zeros_like(per_frame_exp);
+        exp_step = torch::zeros({n_cams}, torch::kFloat32).cuda();
+    }
+
+    // 2. Locked-NDT Global Spatio-Temporal Calibration Refinement (7 global physical params + optional per-frame delta)
     torch::Tensor ext_delta_6d;
     torch::Tensor dt_img;
     std::unique_ptr<torch::optim::Adam> ext_opt;
@@ -1153,18 +1437,47 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
         ext_delta_6d = torch::zeros({6}, torch::kFloat32).cuda().requires_grad_();
         dt_img = torch::zeros({1}, torch::kFloat32).cuda().requires_grad_();
         ext_opt = std::make_unique<torch::optim::Adam>(std::vector<torch::Tensor>{ext_delta_6d, dt_img},
-                                                       pc->extrinsic_lr_);
+                                                       pc->extrinsic_lr_ * lr_scale);
     }
     torch::Tensor frame_delta_6d;
-    std::unique_ptr<torch::optim::Adam> frame_pose_opt;
+    torch::Tensor fp_m, fp_v, fp_step;
     if (pc->refine_cam_poses_) {
         frame_delta_6d = torch::zeros({n_cams, 6}, torch::kFloat32).cuda().requires_grad_();
-        frame_pose_opt =
-            std::make_unique<torch::optim::Adam>(std::vector<torch::Tensor>{frame_delta_6d}, pc->cam_pose_lr_);
+        fp_m = torch::zeros_like(frame_delta_6d);
+        fp_v = torch::zeros_like(frame_delta_6d);
+        fp_step = torch::zeros({n_cams}, torch::kFloat32).cuda();
     }
 
-    const int kExtWarmup = 300;
-    const int kFramePoseWarmup = 1000;
+    auto row_sparse_adam_step = [](torch::Tensor& param, torch::Tensor& m, torch::Tensor& v,
+                                   torch::Tensor& step_cnt, double lr) {
+        if (!param.grad().defined()) return;
+        torch::NoGradGuard no_grad;
+        constexpr float kBeta1 = 0.9f;
+        constexpr float kBeta2 = 0.999f;
+        constexpr float kEps = 1e-8f;
+        auto g = param.grad();
+        auto flat_g = g.reshape({g.size(0), -1});
+        auto idx = torch::nonzero(flat_g.abs().sum(1) > 0.0f).squeeze(1);
+        if (idx.numel() > 0) {
+            auto g_sub = g.index_select(0, idx);
+            auto m_sub = m.index_select(0, idx) * kBeta1 + g_sub * (1.0f - kBeta1);
+            auto v_sub = v.index_select(0, idx) * kBeta2 + g_sub * g_sub * (1.0f - kBeta2);
+            auto t_sub = step_cnt.index_select(0, idx) + 1.0f;
+            m.index_copy_(0, idx, m_sub);
+            v.index_copy_(0, idx, v_sub);
+            step_cnt.index_copy_(0, idx, t_sub);
+
+            std::vector<int64_t> bshape(g_sub.dim(), 1);
+            bshape[0] = idx.size(0);
+            auto bc1 = (1.0f - torch::pow(kBeta1, t_sub)).view(bshape);
+            auto bc2 = (1.0f - torch::pow(kBeta2, t_sub)).view(bshape);
+            auto step_sz = static_cast<float>(lr) / bc1;
+            auto denom = torch::sqrt(v_sub / bc2) + kEps;
+            auto updated = param.index_select(0, idx) - step_sz * (m_sub / denom);
+            param.index_copy_(0, idx, updated);
+        }
+        param.grad().zero_();
+    };
 
     auto build_planar_mask = [&]() -> torch::Tensor {
         if (!pc->ndt_anchored_mode_ || !pc->parent_ndt_idx_.defined() || pc->parent_ndt_idx_.numel() == 0) {
@@ -1178,177 +1491,386 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
     torch::Tensor grad_accum = torch::zeros({pc->xyz_.size(0)}, torch::kFloat32).cuda();
     torch::Tensor grad_count = torch::zeros({pc->xyz_.size(0)}, torch::kFloat32).cuda();
 
-    for (int iter = 1; iter <= total_iters; ++iter) {
-        // Progressive SH degree schedule (0 -> 1 -> 2 -> 3 by iter 2400): locks geometry early, keeps 12k+ full-SH iters
+    // -------------------------------------------------------------------------
+    // 4. Built-in Training Curve & Read-Only Val-PSNR Telemetry (zero leakage)
+    // -------------------------------------------------------------------------
+    std::ofstream curve_csv;
+    if (!save_path.empty()) {
+        std::filesystem::create_directories(save_path);
+        curve_csv.open(save_path + "/training_curve.csv", std::ios::out | std::ios::trunc);
+        if (curve_csv.is_open()) {
+            curve_csv << "step,views_seen,passes,sh_degree,num_gaussians,ema_loss,ema_l1,ema_ssim,ema_depth,"
+                         "train_psnr,val_psnr,elapsed_s\n";
+        }
+    }
+
+    // Build evenly strided monitoring subsets (max 24 train + 24 test views, read-only)
+    std::vector<int> eval_train_ids, eval_test_ids;
+    const int n_test = static_cast<int>(dataset->test_cameras_.size());
+    constexpr int kEvalSubCount = 24;
+    if (pc->offline_eval_interval_ >= 0) {
+        int tr_n = std::min(kEvalSubCount, n_cams);
+        for (int k = 0; k < tr_n; ++k) {
+            eval_train_ids.push_back((tr_n == 1) ? 0 : (k * (n_cams - 1)) / (tr_n - 1));
+        }
+        int te_n = std::min(kEvalSubCount, n_test);
+        for (int k = 0; k < te_n; ++k) {
+            eval_test_ids.push_back((te_n == 1) ? 0 : (k * (n_test - 1)) / (te_n - 1));
+        }
+    }
+
+    const int eval_step_interval = (pc->offline_eval_interval_ < 0)
+                                       ? (total_steps + 1)
+                                       : ((pc->offline_eval_interval_ > 0)
+                                              ? std::max(1, pc->offline_eval_interval_ / batch_size)
+                                              : std::max(1, total_steps / 10));
+
+    auto eval_subset_psnr = [&](bool use_ext_now, bool use_fp_now, bool use_exp_now) -> std::pair<double, double> {
+        torch::NoGradGuard no_grad;
+        double tr_psnr = 0.0, te_psnr = 0.0;
+        for (int idx : eval_train_ids) {
+            const auto& cam = dataset->train_cameras_[idx];
+            torch::Tensor gt = preload_gpu ? gpu_images[idx] : cam->original_image_.cuda();
+            torch::Tensor d6;
+            if (use_ext_now) {
+                d6 = ext_delta_6d - dt_img * cam_twists_gpu.select(0, idx);
+                if (use_fp_now) d6 = d6 + frame_delta_6d.select(0, idx);
+            } else if (use_fp_now) {
+                d6 = frame_delta_6d.select(0, idx);
+            }
+            torch::Tensor e34 = use_exp_now ? per_frame_exp.select(0, idx) : torch::Tensor();
+            auto r_img = std::get<0>(render(cam, pc, bg, use_exp_now, false, 1.0f, d6, e34)).clamp(0.0f, 1.0f);
+            auto gt_c = gt.clamp(0.0f, 1.0f);
+            tr_psnr += loss_utils::psnr(r_img, gt_c).mean().item<double>();
+        }
+        if (!eval_train_ids.empty()) tr_psnr /= static_cast<double>(eval_train_ids.size());
+
+        for (int idx : eval_test_ids) {
+            const auto& cam = dataset->test_cameras_[idx];
+            auto gt = cam->original_image_.cuda().clamp(0.0f, 1.0f);
+            // Leak-free timestamp interpolation of train frame_delta_6d & per_frame_exp
+            int i0 = 0, i1 = 0;
+            float alpha = 0.0f;
+            auto it = std::lower_bound(train_timestamps.begin(), train_timestamps.end(), cam->timestamp_);
+            if (it == train_timestamps.begin()) {
+                i0 = i1 = 0;
+                alpha = 0.0f;
+            } else if (it == train_timestamps.end()) {
+                i0 = i1 = n_cams - 1;
+                alpha = 0.0f;
+            } else {
+                i1 = static_cast<int>(it - train_timestamps.begin());
+                i0 = i1 - 1;
+                double denom = train_timestamps[i1] - train_timestamps[i0];
+                alpha = (denom > 1e-6) ? static_cast<float>(std::clamp((cam->timestamp_ - train_timestamps[i0]) / denom,
+                                                                       0.0, 1.0))
+                                       : 0.0f;
+            }
+            torch::Tensor d6;
+            if (use_ext_now) {
+                float tw_arr[6];
+                for (int k = 0; k < 6; ++k) tw_arr[k] = static_cast<float>(cam->cam_twist_6d_[k]);
+                auto tw_t = torch::from_blob(tw_arr, {6}, torch::kFloat32).clone().cuda();
+                d6 = ext_delta_6d - dt_img * tw_t;
+                if (use_fp_now) {
+                    auto fp_i = (1.0f - alpha) * frame_delta_6d.select(0, i0) + alpha * frame_delta_6d.select(0, i1);
+                    d6 = d6 + fp_i;
+                }
+            } else if (use_fp_now) {
+                d6 = (1.0f - alpha) * frame_delta_6d.select(0, i0) + alpha * frame_delta_6d.select(0, i1);
+            }
+            torch::Tensor e34;
+            if (use_exp_now) {
+                e34 = (1.0f - alpha) * per_frame_exp.select(0, i0) + alpha * per_frame_exp.select(0, i1);
+            }
+            auto r_img = std::get<0>(render(cam, pc, bg, use_exp_now, false, 1.0f, d6, e34)).clamp(0.0f, 1.0f);
+            te_psnr += loss_utils::psnr(r_img, gt).mean().item<double>();
+        }
+        if (!eval_test_ids.empty()) te_psnr /= static_cast<double>(eval_test_ids.size());
+        return {tr_psnr, te_psnr};
+    };
+
+    // -------------------------------------------------------------------------
+    // 5. Main Large-Scale Optimization Loop
+    // -------------------------------------------------------------------------
+    const int sh_step_views = std::max(800, actual_target_views / 12);
+    int views_seen = 0;
+    bool ema_init = false;
+    double ema_loss = 0.0, ema_l1 = 0.0, ema_ssim = 0.0, ema_depth = 0.0;
+    std::vector<int> batch_cam_ids(batch_size, 0);
+
+    for (int step = 1; step <= total_steps; ++step) {
+        // Progressive SH degree schedule (0 -> 1 -> 2 -> 3 over first 25% of view renders)
         int active_sh = target_sh_degree;
-        if (total_iters >= 6000) {
-            active_sh = std::min(target_sh_degree, (iter - 1) / 800);
+        if (actual_target_views >= 6000) {
+            active_sh = std::min(target_sh_degree, views_seen / sh_step_views);
         }
         pc->sh_degree_ = active_sh;
 
-        // Exponential decay on position, scaling, and camera pose LRs
-        double t = static_cast<double>(iter - 1) / std::max(1, total_iters - 1);
+        // Exponential decay on position, scaling, and camera/exposure LRs
+        double t = static_cast<double>(step - 1) / std::max(1, total_steps - 1);
         double cur_pos_lr = lr_pos_init * std::pow(lr_pos_final / std::max(1e-8, lr_pos_init), t);
         double cur_scale_lr = lr_scale_init * std::pow(lr_scale_final / std::max(1e-8, lr_scale_init), t);
         pc->sparse_optimizer_->param_groups()[0].options().set_lr(cur_pos_lr);
         pc->sparse_optimizer_->param_groups()[4].options().set_lr(cur_scale_lr);
         if (ext_opt) {
-            double cur_ext_lr = pc->extrinsic_lr_ * std::pow(0.1, t);
+            double cur_ext_lr = pc->extrinsic_lr_ * lr_scale * std::pow(0.1, t);
             ext_opt->param_groups()[0].options().set_lr(cur_ext_lr);
         }
-        if (frame_pose_opt) {
-            double cur_fp_lr = pc->cam_pose_lr_ * std::pow(0.1, t);
-            frame_pose_opt->param_groups()[0].options().set_lr(cur_fp_lr);
+        const double cur_fp_lr = pc->cam_pose_lr_ * lr_scale * std::pow(0.1, t);
+        const double cur_exp_lr = pc->exposure_lr_ * lr_scale * std::pow(0.1, t);
+
+        const bool use_ext = (pc->refine_extrinsic_ && views_seen >= kExtWarmupViews);
+        const bool use_fp = (pc->refine_cam_poses_ && views_seen >= kFramePoseWarmupViews);
+        const bool use_exp = (pc->apply_exposure_ && views_seen >= kExpWarmupViews);
+
+        // Select a mini-batch of `batch_size` views (75% epoch-shuffled backbone + 25% hard-view importance)
+        const bool use_hard_batch =
+            (epoch_idx >= 2 && pc->offline_hard_view_ratio_ > 0.0 && uni01(gen) < pc->offline_hard_view_ratio_);
+        if (use_hard_batch) {
+            int anchor_v = hard_dist(gen);
+            batch_cam_ids[0] = anchor_v;
+            const auto& blk = spatial_blocks[cam_to_block[anchor_v]];
+            if (batch_size > 1) {
+                std::uniform_int_distribution<size_t> blk_uni(0, blk.size() - 1);
+                for (int b = 1; b < batch_size; ++b) {
+                    int cand = blk[blk_uni(gen)];
+                    for (int retry = 0; retry < 3; ++retry) {
+                        bool dup = false;
+                        for (int p = 0; p < b; ++p) {
+                            if (batch_cam_ids[p] == cand) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) break;
+                        cand = blk[blk_uni(gen)];
+                    }
+                    batch_cam_ids[b] = cand;
+                }
+            }
+        } else {
+            for (int b = 0; b < batch_size; ++b) {
+                if (queue_pos >= epoch_queue.size()) {
+                    refill_epoch_queue();
+                }
+                batch_cam_ids[b] = epoch_queue[queue_pos++];
+            }
         }
 
-        const int cam_idx = view_dist(gen);
-        const auto& cam = dataset->train_cameras_[cam_idx];
-        torch::Tensor gt_image =
-            preload_gpu ? gpu_images[cam_idx] : cam->original_image_.to(torch::kCUDA, /*non_blocking=*/true);
-        torch::Tensor gt_depth =
-            preload_gpu ? gpu_depths[cam_idx] : cam->original_depth_.to(torch::kCUDA, /*non_blocking=*/true);
+        const float inv_bs = 1.0f / static_cast<float>(batch_size);
+        const bool track_adc = (views_seen <= kDensifyUntilViews);
+        torch::Tensor batch_visible;
+        double step_loss_acc = 0.0, step_l1_acc = 0.0, step_ssim_acc = 0.0, step_depth_acc = 0.0;
 
-        // Compose active camera-space 6D pose delta: dxi = ext_delta_6d - dt_img * twist_c
-        torch::Tensor active_delta;
-        const bool use_ext = (pc->refine_extrinsic_ && iter >= kExtWarmup);
-        const bool use_fp = (pc->refine_cam_poses_ && iter >= kFramePoseWarmup);
-        if (use_ext) {
-            active_delta = ext_delta_6d - dt_img * cam_twists_gpu.select(0, cam_idx);
+        for (int b = 0; b < batch_size; ++b) {
+            const int cam_idx = batch_cam_ids[b];
+            const auto& cam = dataset->train_cameras_[cam_idx];
+            torch::Tensor gt_image =
+                preload_gpu ? gpu_images[cam_idx] : cam->original_image_.to(torch::kCUDA, /*non_blocking=*/true);
+            torch::Tensor gt_depth =
+                preload_gpu ? gpu_depths[cam_idx] : cam->original_depth_.to(torch::kCUDA, /*non_blocking=*/true);
+
+            // Compose active camera-space 6D pose delta: dxi = ext_delta_6d - dt_img * twist_c + frame_delta
+            torch::Tensor active_delta;
+            if (use_ext) {
+                active_delta = ext_delta_6d - dt_img * cam_twists_gpu.select(0, cam_idx);
+                if (use_fp) {
+                    active_delta = active_delta + frame_delta_6d.select(0, cam_idx);
+                }
+            } else if (use_fp) {
+                active_delta = frame_delta_6d.select(0, cam_idx);
+            }
+
+            torch::Tensor active_exp;
+            if (use_exp) {
+                active_exp = per_frame_exp.select(0, cam_idx);
+            }
+
+            auto render_pkg = render(cam, pc, bg, use_exp, false, 1.0f, active_delta, active_exp);
+            auto rendered_image = std::get<0>(render_pkg);
+            auto rendered_depth = std::get<1>(render_pkg);
+            auto screenspace_pts = std::get<3>(render_pkg);
+            auto visible = std::get<4>(render_pkg);
+            if (track_adc && screenspace_pts.requires_grad() && !screenspace_pts.is_leaf()) {
+                screenspace_pts.retain_grad();
+            }
+
+            // Edge-weighted L1 + 1-pixel discrete gradient consistency + Fused-SSIM
+            auto [Ll1_edge, L_grad] = loss_utils::edge_weighted_l1_and_grad_loss(rendered_image, gt_image, kBetaEdge);
+            auto rendered_unsq = rendered_image.unsqueeze(0);
+            auto gt_unsq = gt_image.unsqueeze(0);
+            auto ssim_val = loss_utils::fused_ssim(rendered_unsq, gt_unsq);
+            auto rgb_loss = (1.0f - lambda_dssim) * Ll1_edge + lambda_dssim * (1.0f - ssim_val) + kLambdaGrad * L_grad;
+            auto loss = rgb_loss;
+
+            float dep_scalar = 0.0f;
+            if (pc->optimize_depth_) {
+                float cur_lambda_depth = (t < 0.6) ? lambda_depth_init : (lambda_depth_init * 0.25f);
+                auto mask = (gt_depth > 0.2f) & (gt_depth < 45.0f) & (rendered_depth > 0.1f) & (rendered_depth < 120.0f);
+                auto abs_diff = torch::abs(rendered_depth - gt_depth);
+                auto huber_elem = torch::where(abs_diff < kHuberDelta, 0.5f * abs_diff * abs_diff,
+                                               kHuberDelta * (abs_diff - 0.5f * kHuberDelta));
+                auto masked_huber = torch::where(mask, huber_elem, 0.0f);
+                auto denom = mask.to(torch::kFloat32).sum().clamp_min(1.0f);
+                auto depth_term = masked_huber.sum() / denom;
+                loss = loss + cur_lambda_depth * depth_term;
+                dep_scalar = depth_term.detach().item<float>();
+            }
+
+            // Planar Flatness & Normal Alignment Regularizer (applied once per batch on b==0 to save compute)
+            if (b == 0 && is_planar.defined() && is_planar.numel() == pc->xyz_.size(0)) {
+                auto scales = pc->getScaling();
+                auto thick_pen = torch::relu(scales.select(1, 2) - 0.008f);
+                auto q_loc = torch::nn::functional::normalize(pc->rotation_);
+                auto tilt_pen = q_loc.select(1, 1).pow(2) + q_loc.select(1, 2).pow(2);
+                auto reg_elem = torch::where(is_planar, thick_pen + 0.5f * tilt_pen, 0.0f);
+                auto p_denom = is_planar.to(torch::kFloat32).sum().clamp_min(1.0f);
+                // Multiply by batch_size before inv_bs division so total flatness weight is batch-size invariant
+                loss = loss + (kLambdaFlat * static_cast<float>(batch_size)) * (reg_elem.sum() / p_denom);
+            }
+
+            // Gentle canonical + temporal-smoothness regularization on per-frame exposure & pose jitter
+            if (use_exp) {
+                loss = loss + 0.05f * (active_exp - eye_3x4).pow(2).mean();
+                if (cam_idx > 0) {
+                    loss = loss + 0.05f * (active_exp - per_frame_exp.select(0, cam_idx - 1)).pow(2).mean();
+                }
+                if (cam_idx + 1 < n_cams) {
+                    loss = loss + 0.05f * (active_exp - per_frame_exp.select(0, cam_idx + 1)).pow(2).mean();
+                }
+            }
             if (use_fp) {
-                active_delta = active_delta + frame_delta_6d.select(0, cam_idx);
+                auto fp = frame_delta_6d.select(0, cam_idx);
+                loss = loss + 0.05f * fp.pow(2).sum();
+                if (cam_idx > 0) {
+                    loss = loss + 0.10f * (fp - frame_delta_6d.select(0, cam_idx - 1)).pow(2).sum();
+                }
+                if (cam_idx + 1 < n_cams) {
+                    loss = loss + 0.10f * (fp - frame_delta_6d.select(0, cam_idx + 1)).pow(2).sum();
+                }
             }
-        } else if (use_fp) {
-            active_delta = frame_delta_6d.select(0, cam_idx);
-        }
 
-        torch::Tensor active_exp;
-        if (pc->apply_exposure_) {
-            active_exp = per_frame_exp.select(0, cam_idx);
-        }
+            auto scaled_loss = (batch_size > 1) ? (loss * inv_bs) : loss;
+            scaled_loss.backward();
 
-        auto render_pkg = render(cam, pc, bg, pc->apply_exposure_, false, 1.0f, active_delta, active_exp);
-        auto rendered_image = std::get<0>(render_pkg);
-        auto rendered_depth = std::get<1>(render_pkg);
-        auto screenspace_pts = std::get<3>(render_pkg);
-        auto visible = std::get<4>(render_pkg);
-        if (iter <= kDensifyUntil && screenspace_pts.requires_grad() && !screenspace_pts.is_leaf()) {
-            screenspace_pts.retain_grad();
-        }
+            // Update per-view online EMA photometric loss for hard-view importance sampling
+            const double rgb_l = static_cast<double>(rgb_loss.detach().item<float>());
+            view_ema_loss[cam_idx] = (view_ema_loss[cam_idx] < 0.0) ? rgb_l : (0.7 * view_ema_loss[cam_idx] + 0.3 * rgb_l);
 
-        // Edge-weighted L1 + 1-pixel discrete gradient consistency + Fused-SSIM
-        auto [Ll1_edge, L_grad] = loss_utils::edge_weighted_l1_and_grad_loss(rendered_image, gt_image, kBetaEdge);
-        auto rendered_unsq = rendered_image.unsqueeze(0);
-        auto gt_unsq = gt_image.unsqueeze(0);
-        auto ssim_val = loss_utils::fused_ssim(rendered_unsq, gt_unsq);
-        auto loss = (1.0f - lambda_dssim) * Ll1_edge + lambda_dssim * (1.0f - ssim_val) + kLambdaGrad * L_grad;
+            step_loss_acc += static_cast<double>(loss.detach().item<float>());
+            step_l1_acc += static_cast<double>(Ll1_edge.detach().item<float>());
+            step_ssim_acc += static_cast<double>(ssim_val.detach().item<float>());
+            step_depth_acc += static_cast<double>(dep_scalar);
 
-        if (pc->optimize_depth_) {
-            // Keep strong depth weight in first 60% to lock geometry, gently taper in final 40% to polish fine RGB seams
-            float cur_lambda_depth = (t < 0.6) ? lambda_depth_init : (lambda_depth_init * 0.25f);
-            auto mask = (gt_depth > 0.2f) & (gt_depth < 45.0f) & (rendered_depth > 0.1f);
-            auto abs_diff = torch::abs(rendered_depth - gt_depth);
-            auto huber_elem = torch::where(abs_diff < kHuberDelta, 0.5f * abs_diff * abs_diff,
-                                           kHuberDelta * (abs_diff - 0.5f * kHuberDelta));
-            auto masked_huber = torch::where(mask, huber_elem, 0.0f);
-            auto denom = mask.to(torch::kFloat32).sum().clamp_min(1.0f);
-            loss = loss + cur_lambda_depth * (masked_huber.sum() / denom);
-        }
-
-        // Planar Flatness & Normal Alignment Regularizer
-        if (is_planar.defined() && is_planar.numel() == pc->xyz_.size(0)) {
-            auto scales = pc->getScaling();
-            auto thick_pen = torch::relu(scales.select(1, 2) - 0.008f);
-            auto q_loc = torch::nn::functional::normalize(pc->rotation_);
-            auto tilt_pen = q_loc.select(1, 1).pow(2) + q_loc.select(1, 2).pow(2);
-            auto reg_elem = torch::where(is_planar, thick_pen + 0.5f * tilt_pen, 0.0f);
-            auto p_denom = is_planar.to(torch::kFloat32).sum().clamp_min(1.0f);
-            loss = loss + kLambdaFlat * (reg_elem.sum() / p_denom);
-        }
-
-        // Gentle canonical + temporal-smoothness regularization on per-frame exposure & per-frame pose jitter
-        if (pc->apply_exposure_) {
-            loss = loss + 0.02f * (active_exp - eye_3x4).pow(2).mean();
-            if (cam_idx > 0) {
-                loss = loss + 0.05f * (active_exp - per_frame_exp.select(0, cam_idx - 1)).pow(2).mean();
+            if (track_adc && screenspace_pts.grad().defined()) {
+                torch::NoGradGuard no_grad;
+                // Undo 1/batch_size scaling so kGradThresh stays invariant across batch sizes
+                auto g2d = screenspace_pts.grad().index({torch::indexing::Slice(), torch::indexing::Slice(0, 2)}).norm(2, 1) *
+                           static_cast<float>(batch_size);
+                auto vis_f = visible.to(torch::kFloat32);
+                grad_accum.add_(g2d * vis_f);
+                grad_count.add_(vis_f);
             }
-            if (cam_idx + 1 < n_cams) {
-                loss = loss + 0.05f * (active_exp - per_frame_exp.select(0, cam_idx + 1)).pow(2).mean();
-            }
-        }
-        if (use_fp) {
-            auto fp = frame_delta_6d.select(0, cam_idx);
-            loss = loss + 0.05f * fp.pow(2).sum();
-            // Temporal smoothness prior so per-frame deltas form a continuous residual trajectory delta(t)
-            if (cam_idx > 0) {
-                loss = loss + 0.10f * (fp - frame_delta_6d.select(0, cam_idx - 1)).pow(2).sum();
-            }
-            if (cam_idx + 1 < n_cams) {
-                loss = loss + 0.10f * (fp - frame_delta_6d.select(0, cam_idx + 1)).pow(2).sum();
-            }
+
+            batch_visible = batch_visible.defined() ? (batch_visible | visible) : visible;
+            views_seen += 1;
         }
 
-        loss.backward();
-
-        if (iter <= kDensifyUntil && screenspace_pts.grad().defined()) {
-            torch::NoGradGuard no_grad;
-            auto g2d = screenspace_pts.grad().index({torch::indexing::Slice(), torch::indexing::Slice(0, 2)}).norm(2, 1);
-            auto vis_f = visible.to(torch::kFloat32);
-            grad_accum.add_(g2d * vis_f);
-            grad_count.add_(vis_f);
-        }
-
-        pc->sparse_optimizer_->set_visibility_and_N(visible, pc->xyz_.size(0));
+        // Single optimizer step over union visibility of all views in the mini-batch
+        pc->sparse_optimizer_->set_visibility_and_N(batch_visible, pc->xyz_.size(0));
         pc->sparse_optimizer_->step();
         pc->sparse_optimizer_->zero_grad(true);
-        if (per_frame_exp_opt) {
-            per_frame_exp_opt->step();
-            per_frame_exp_opt->zero_grad(true);
-            // Enforce exact zero-mean canonical exposure across all frames so SH colors stay 100% canonical!
+
+        if (use_exp && per_frame_exp.defined()) {
+            row_sparse_adam_step(per_frame_exp, exp_m, exp_v, exp_step, cur_exp_lr);
             torch::NoGradGuard no_grad;
-            auto mean_shift = per_frame_exp.mean(0, /*keepdim=*/true) - eye_3x4.unsqueeze(0);
-            per_frame_exp.sub_(mean_shift);
+            auto delta_e = per_frame_exp - eye_3x4.unsqueeze(0);
+            delta_e.clamp_(-0.18f, 0.18f);
+            delta_e.sub_(delta_e.mean(0, /*keepdim=*/true));
+            per_frame_exp.copy_(eye_3x4.unsqueeze(0) + delta_e);
         }
         if (use_ext && ext_opt) {
             ext_opt->step();
             ext_opt->zero_grad(true);
             torch::NoGradGuard no_grad;
-            // Safety clamp: extrinsic delta <= 3 deg, 15 cm; global time offset <= 80 ms
             ext_delta_6d.index({torch::indexing::Slice(0, 3)}).clamp_(-0.052f, 0.052f);
             ext_delta_6d.index({torch::indexing::Slice(3, 6)}).clamp_(-0.15f, 0.15f);
             dt_img.clamp_(-0.08f, 0.08f);
         }
-        if (use_fp && frame_pose_opt) {
-            frame_pose_opt->step();
-            frame_pose_opt->zero_grad(true);
+        if (use_fp && frame_delta_6d.defined()) {
+            row_sparse_adam_step(frame_delta_6d, fp_m, fp_v, fp_step, cur_fp_lr);
             torch::NoGradGuard no_grad;
-            // Project out mean per-frame shift into global extrinsic so per-frame jitter stays strictly zero-mean
             auto mean_fp = frame_delta_6d.mean(0, /*keepdim=*/true);
             frame_delta_6d.sub_(mean_fp);
             if (use_ext && ext_delta_6d.defined()) {
                 ext_delta_6d.add_(mean_fp.squeeze(0));
             }
-            // Keep per-frame residual tight: <= 0.6 deg, 2.5 cm
             frame_delta_6d.index({torch::indexing::Slice(), torch::indexing::Slice(0, 3)}).clamp_(-0.0105f, 0.0105f);
             frame_delta_6d.index({torch::indexing::Slice(), torch::indexing::Slice(3, 6)}).clamp_(-0.025f, 0.025f);
         }
 
-        // Progressive-Quota Anchored ADC (saves budget for late 1-2px edge refinement)
-        if (total_iters >= 2000 && iter >= kDensifyStart && iter <= kDensifyUntil &&
-            ((iter - kDensifyStart) % kDensifyInterval == 0)) {
+        // Update EMA telemetry
+        const double inv_bs_d = 1.0 / static_cast<double>(batch_size);
+        const double cur_loss = step_loss_acc * inv_bs_d;
+        const double cur_l1 = step_l1_acc * inv_bs_d;
+        const double cur_ssim = step_ssim_acc * inv_bs_d;
+        const double cur_dep = step_depth_acc * inv_bs_d;
+        if (!ema_init) {
+            ema_loss = cur_loss;
+            ema_l1 = cur_l1;
+            ema_ssim = cur_ssim;
+            ema_depth = cur_dep;
+            ema_init = true;
+        } else {
+            constexpr double kEmaAlpha = 0.02;
+            ema_loss = (1.0 - kEmaAlpha) * ema_loss + kEmaAlpha * cur_loss;
+            ema_l1 = (1.0 - kEmaAlpha) * ema_l1 + kEmaAlpha * cur_l1;
+            ema_ssim = (1.0 - kEmaAlpha) * ema_ssim + kEmaAlpha * cur_ssim;
+            ema_depth = (1.0 - kEmaAlpha) * ema_depth + kEmaAlpha * cur_dep;
+        }
+
+        // Progressive-Quota Anchored ADC triggered on view-render milestones
+        if (actual_target_views >= 2000 && views_seen >= next_densify_views && views_seen <= kDensifyUntilViews) {
             auto avg_grad = grad_accum / grad_count.clamp_min(1.0f);
             pc->densifyAndPruneNDT(avg_grad, kGradThresh, kMaxGaussians, kMinOpacity, kMaxAddPerRound);
             is_planar = build_planar_mask();
             grad_accum = torch::zeros({pc->xyz_.size(0)}, torch::kFloat32).cuda();
             grad_count = torch::zeros({pc->xyz_.size(0)}, torch::kFloat32).cuda();
+            next_densify_views += kDensifyIntervalViews;
         }
 
-        if (iter % 1500 == 0 || iter == total_iters) {
-            LOG(INFO) << "[GS3D-NDT] Iter " << iter << "/" << total_iters << " | SH=" << pc->sh_degree_
-                      << " | N=" << pc->xyz_.size(0) << " | loss=" << std::fixed << std::setprecision(4)
-                      << loss.item<float>();
+        if (step % eval_step_interval == 0 || step == total_steps) {
+            const double passes = static_cast<double>(views_seen) / std::max(1, n_cams);
+            const double elapsed_s =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t_opt_begin).count();
+            auto [tr_psnr, te_psnr] = eval_subset_psnr(use_ext, use_fp, use_exp);
+            LOG(INFO) << "[GS3D-NDT] Step " << step << "/" << total_steps << " (views=" << views_seen << "/"
+                      << actual_target_views << ", " << std::fixed << std::setprecision(1) << passes << " passes)"
+                      << " | SH=" << pc->sh_degree_ << " | N=" << pc->xyz_.size(0) << " | ema_loss="
+                      << std::setprecision(4) << ema_loss << " (l1=" << ema_l1 << " ssim=" << std::setprecision(3)
+                      << ema_ssim << " dep=" << ema_depth << ")"
+                      << " | SubPSNR tr=" << std::setprecision(2) << tr_psnr << " val=" << te_psnr << " | "
+                      << std::setprecision(1) << elapsed_s << "s";
+            if (curve_csv.is_open()) {
+                curve_csv << step << "," << views_seen << "," << std::fixed << std::setprecision(2) << passes << ","
+                          << pc->sh_degree_ << "," << pc->xyz_.size(0) << "," << std::setprecision(5) << ema_loss << ","
+                          << ema_l1 << "," << ema_ssim << "," << ema_depth << "," << std::setprecision(3) << tr_psnr
+                          << "," << te_psnr << "," << std::setprecision(2) << elapsed_s << "\n";
+                curve_csv.flush();
+            }
         }
     }
+    if (curve_csv.is_open()) {
+        curve_csv.close();
+        LOG(INFO) << "[GS3D-NDT] Saved training curve telemetry to " << save_path << "/training_curve.csv";
+    }
     pc->sh_degree_ = target_sh_degree;
+    // Restore unscaled base LRs on sparse_optimizer_
+    pc->sparse_optimizer_->param_groups()[1].options().set_lr(pc->feature_lr_);
+    pc->sparse_optimizer_->param_groups()[2].options().set_lr(pc->feature_lr_ / 20.0);
+    pc->sparse_optimizer_->param_groups()[3].options().set_lr(pc->opacity_lr_);
+    pc->sparse_optimizer_->param_groups()[5].options().set_lr(pc->rotation_lr_);
 
     // Bake the learned 7-DoF global spatio-temporal calibration (6-DoF extrinsic + 1-DoF time offset)
     // and optional continuous residual trajectory delta(t) into ALL cameras (train + test),

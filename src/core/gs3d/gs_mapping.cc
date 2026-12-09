@@ -301,7 +301,12 @@ struct GSMapping::Impl {
                     cv::cvtColor(view.image_bgr, image_rgb, cv::COLOR_BGR2RGB);
                     image_rgb.convertTo(image_rgb, CV_32FC3, 1.0f / 255.0f);
 
-                    if (!view.sparse_depth.empty()) {
+                    const cv::Mat& pda_input = !view.map_depth.empty() ? view.map_depth : view.sparse_depth;
+                    if (!pda_input.empty()) {
+                        view.promptda_map = promptda_completer.complete(image_rgb, pda_input);
+                        pda_cnt++;
+                    }
+                    if (is_vis_view[vi] && !view.sparse_depth.empty()) {
                         view.promptda_sparse = promptda_completer.complete(image_rgb, view.sparse_depth);
                         pda_cnt++;
                     }
@@ -368,9 +373,11 @@ struct GSMapping::Impl {
 
             auto cam = std::make_shared<Camera>();
             cam->original_image_ = tensor_utils::cvMat2TorchTensor_Float32(image_rgb, torch::kCPU, v.is_train);
-            cv::Mat sup_depth = !v.promptda_sparse.empty()
-                                    ? v.promptda_sparse
-                                    : (!v.planar_depth.empty() ? v.planar_depth : v.sparse_depth);
+            cv::Mat sup_depth = !v.promptda_map.empty()
+                                    ? v.promptda_map
+                                    : (!v.promptda_sparse.empty()
+                                           ? v.promptda_sparse
+                                           : (!v.planar_depth.empty() ? v.planar_depth : v.sparse_depth));
             cam->original_depth_ = tensor_utils::cvMat2TorchTensor_Float32(sup_depth, torch::kCPU, v.is_train);
             cam->image_name_ = v.image_name;
             cam->timestamp_ = v.timestamp;
@@ -417,6 +424,10 @@ struct GSMapping::Impl {
                 std::string prefix = vis_dir + "/" + ss.str();
 
                 NDTAnchorMap::SaveStage1DepthAndNDTVis(v, prefix + "_depth_ndt.jpg", params_.ndt_completion_max_depth);
+                if (!v.promptda_map.empty() || !v.promptda_sparse.empty()) {
+                    NDTAnchorMap::SaveStage1MapVsWindowDepthVis(v, prefix + "_map_vs_window_depth.jpg",
+                                                                params_.ndt_completion_max_depth);
+                }
                 if (!v.promptda_sparse.empty() || !v.promptda_fused.empty()) {
                     NDTAnchorMap::SaveStage1SPNetVsPromptDAVis(v, prefix + "_spnet_vs_promptda.jpg",
                                                                params_.ndt_completion_max_depth);
@@ -443,7 +454,10 @@ struct GSMapping::Impl {
                     snap.image_name = v.image_name;
                     snap.gt_bgr = v.image_bgr.clone();
                     snap.iter0_bgr = iter0_bgr.clone();
-                    snap.aligned_depth = !v.promptda_sparse.empty() ? v.promptda_sparse.clone() : v.planar_depth.clone();
+                    snap.aligned_depth = !v.promptda_map.empty()
+                                             ? v.promptda_map.clone()
+                                             : (!v.promptda_sparse.empty() ? v.promptda_sparse.clone()
+                                                                           : v.planar_depth.clone());
                     snap.cam = cam_it->second;
                     stage2_snapshots.push_back(std::move(snap));
                 }
@@ -472,10 +486,10 @@ struct GSMapping::Impl {
 
         // 8. 离线全局多轮训练（Stage 2）
         auto t_opt0 = std::chrono::steady_clock::now();
-        optimizeOfflineNDT(dataset_, gaussians_, params_.offline_total_iters);
+        optimizeOfflineNDT(dataset_, gaussians_, params_.offline_total_iters, save_path);
         torch::cuda::synchronize();
         auto t_opt1 = std::chrono::steady_clock::now();
-        LOG(INFO) << "[GS3D-NDT] Offline optimization (" << params_.offline_total_iters << " iters) finished in "
+        LOG(INFO) << "[GS3D-NDT] Offline optimization finished in "
                   << std::chrono::duration<double>(t_opt1 - t_opt0).count() << "s";
 
         torch::NoGradGuard no_grad;

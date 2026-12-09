@@ -16,6 +16,7 @@
 
 DEFINE_string(input_bag, "", "输入数据包");
 DEFINE_string(config, "./config/default.yaml", "配置文件");
+DEFINE_string(map_path, "", "输出地图目录（留空则默认 ./data/new_map/）");
 
 /// 运行一个LIO前端，带可视化
 int main(int argc, char** argv) {
@@ -103,7 +104,7 @@ int main(int argc, char** argv) {
 
     rosbag.Go();
 
-    slam.SaveMap("");
+    slam.SaveMap(FLAGS_map_path);
     Timer::PrintAll();
 
     LOG(INFO) << "done";

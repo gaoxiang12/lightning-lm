@@ -12,7 +12,7 @@ fasterlio:
   lidar_type: 2                # 2 for Velodyne PointCloud2
   scan_line: 16
   blind: 0.8
-  time_scale: 1e-3
+  time_scale: 1000.0           # S3E Velodyne time 字段单位为秒 [-0.1, 0.0]s -> 转为 ms
 
   skip_lidar_num: 0
   point_filter_num: 2
@@ -119,9 +119,9 @@ gs3d:
   min_depth: 0.5
   start_delay: 1.0
 
-  select_every_k_frame: 8
+  select_every_k_frame: 5
   depth_completion: true
-  patch_size: 10
+  patch_size: 6
   max_depth: 25.0
   engine_path: /home/gaoxiang/data/Code/Gaussian-LIC/ckpt/spnet_512_640.engine
   promptda_engine_path: /home/gaoxiang/data/Code/Gaussian-LIC/ckpt/promptda_vitl_518_644.engine
@@ -148,12 +148,12 @@ gs3d:
   lambda_depth: 0.015
   iteration_decay: false
 
-  apply_exposure: false
+  apply_exposure: true
   exposure_lr: 0.002
-  skybox_points_num: 0
-  skybox_radius: 1000
+  skybox_points_num: 12000
+  skybox_radius: 450
 
-  # 离线建图后紧耦合 0.5m NDT-Anchored 3DGS 参数（方案 A: PromptDA-Large + 鲁棒对齐）
+  # 离线建图后紧耦合 0.5m NDT-Anchored 3DGS 参数（方案 A: PromptDA-Large + 鲁棒对齐 + 户外天空穹顶）
   offline_ndt_mode: true
   stage1_only: false
   save_stage1_vis: true
@@ -161,17 +161,23 @@ gs3d:
   ndt_voxel_size: 0.5
   ndt_max_normal_bound: 0.04
   ndt_occ_depth_tol: 0.20
-  ndt_max_depth: 65.0
-  ndt_planar_coarse_stride: 8
-  ndt_planar_fine_stride: 3
+  ndt_max_depth: 80.0
+  ndt_planar_coarse_stride: 6
+  ndt_planar_fine_stride: 2
   ndt_grad_threshold: 22.0
-  ndt_max_gs_per_planar: 64
+  ndt_max_gs_per_planar: 96
   ndt_max_pts_per_volumetric: 24
   ndt_add_completion_free_gs: true
-  ndt_completion_max_depth: 40.0
-  offline_total_iters: 15000
+  ndt_completion_max_depth: 50.0
+  offline_total_iters: 30000
+  offline_min_passes_per_view: 55.0   # 大场景自适应保底单图访问轮数（<=0 关闭）
+  offline_max_total_iters: 150000     # 自适应总视角渲染次数安全上限（<=0 不限）
+  offline_batch_size: 4               # 多视角梯度累积 Batch 大小（联合可见性 SparseAdam + sqrt(B) 学习率缩放）
+  offline_spatial_block_size: 40.0    # 空间分块边长（米），使每个 Batch 采到视锥重叠的邻近视角（<=0 关闭）
+  offline_hard_view_ratio: 0.25       # 在线难例/轨迹稀疏/高纹理视角加权采样比例（其余 75% 为无放回全覆盖）
+  offline_eval_interval: 0            # 0=自动输出约10个训练曲线监测点（training_curve.csv），<0 关闭
   offline_max_gaussians: 0     # <= 0 表示无硬性上限，按场景复杂度和梯度自然增密收敛
   refine_extrinsic: true
-  refine_cam_poses: false
+  refine_cam_poses: true
   extrinsic_lr: 0.0005
   cam_pose_lr: 0.0002

@@ -238,7 +238,13 @@ void NDTAnchorMap::BuildFromGlobalCloud(const CloudPtr& global_cloud) {
             }
         }
 
-        // 仅对 Linear / Volumetric 留存子采样点以控制内存（Planar 靠切平面射线求交，不需留点）
+        // 留存全部 5cm 全局地图点的紧凑局部浮点偏移（仅 12B/点），供离线视锥投影生成高密度防穿墙 map_depth
+        anchor.map_pts_local.reserve(pts.size());
+        for (const auto& p : pts) {
+            anchor.map_pts_local.emplace_back((p - anchor.mu).cast<float>());
+        }
+
+        // 仅对 Linear / Volumetric 留存子采样点以控制初始化数量（Planar 靠切平面射线求交，不需留点）
         if (anchor.type != NDTType::PLANAR) {
             if (static_cast<int>(pts.size()) <= opt_.max_pts_per_volumetric) {
                 anchor.pts_world = std::move(pts);
@@ -437,19 +443,30 @@ void NDTAnchorMap::RasterizePlanarForView(OfflineView& view, bool render_class_v
         }
     }
 
-    // 生成融合深度图 fused_depth: 以 Planar 硬遮挡深度为基础，叠加前景可见的 Linear/Volumetric 点云与原始稀疏雷达深度
-    view.fused_depth = view.planar_depth.clone();
+    // 离线 5cm 全局地图防穿墙投影深度图 view.map_depth（先 Planar 硬遮挡 + 再 5x5 局部双侧可见性滤波防穿缝）
     const Eigen::Matrix3f R_cw_f = R_cw.cast<float>();
-    for (int aid : non_planar_anchor_ids_) {
-        const auto& anchor = anchors_[aid];
-        // Subtract t_wc in double precision first to avoid cancellation at large world coordinates
+    cv::Mat raw_map_depth = cv::Mat::zeros(H, W, CV_32FC1);
+    const float voxel_pad_f = static_cast<float>(opt_.voxel_size * 1.6);
+    const float max_focal_f = std::max(fx_f, fy_f);
+    for (const auto& anchor : anchors_) {
+        if (anchor.map_pts_local.empty()) continue;
         Eigen::Vector3f mu_cf = R_cw_f * (anchor.mu - t_wc).cast<float>();
-        if (mu_cf.z() < min_depth_f - static_cast<float>(opt_.voxel_size) ||
-            mu_cf.z() > max_depth_f + static_cast<float>(opt_.voxel_size)) {
+        const float mz = mu_cf.z();
+        if (mz < min_depth_f - static_cast<float>(opt_.voxel_size) ||
+            mz > max_depth_f + static_cast<float>(opt_.voxel_size)) {
             continue;
         }
-        for (const auto& pw : anchor.pts_world) {
-            Eigen::Vector3f pc = R_cw_f * (pw - t_wc).cast<float>();
+        if (mz > 0.2f) {
+            float ux = fx_f * mu_cf.x() / mz + cx_f;
+            float uy = fy_f * mu_cf.y() / mz + cy_f;
+            float r_px = max_focal_f * voxel_pad_f / mz;
+            if (ux + r_px < 0.0f || ux - r_px >= static_cast<float>(W) || uy + r_px < 0.0f ||
+                uy - r_px >= static_cast<float>(H)) {
+                continue;
+            }
+        }
+        for (const auto& p_rel : anchor.map_pts_local) {
+            Eigen::Vector3f pc = mu_cf + R_cw_f * p_rel;
             const float d = pc.z();
             if (d < min_depth_f || d > max_depth_f) continue;
             const float inv_d = 1.0f / d;
@@ -457,11 +474,53 @@ void NDTAnchorMap::RasterizePlanarForView(OfflineView& view, bool render_class_v
             const int v = static_cast<int>(std::lround(fy_f * pc.y() * inv_d + cy_f));
             if (u < 0 || u >= W || v < 0 || v >= H) continue;
             const float pd = view.planar_depth.ptr<float>(v)[u];
-            // 仅叠加位于 Planar 前景（或 Planar 无覆盖处）的点，绝不穿墙
             if (pd > 0.0f && d > pd + occ_tol_f) continue;
-            float& fd = view.fused_depth.ptr<float>(v)[u];
-            if (fd == 0.0f || d < fd) {
-                fd = d;
+            float& md = raw_map_depth.ptr<float>(v)[u];
+            if (md == 0.0f || d < md) {
+                md = d;
+            }
+        }
+    }
+
+    // 5x5 局部双侧可见性滤波：剔除从前景物体/墙体 5cm 点隙间漏出的远景穿墙点，同时保留前景轮廓锐边
+    view.map_depth = raw_map_depth.clone();
+    for (int y = 2; y < H - 2; ++y) {
+        const float* r_cur = raw_map_depth.ptr<float>(y);
+        float* dst_row = view.map_depth.ptr<float>(y);
+        for (int x = 2; x < W - 2; ++x) {
+            const float d = r_cur[x];
+            if (d <= 0.0f) continue;
+            int closer_cnt = 0;
+            bool has_left = false, has_right = false, has_top = false, has_bottom = false;
+            for (int dy = -2; dy <= 2; ++dy) {
+                const float* r_nb = raw_map_depth.ptr<float>(y + dy);
+                for (int dx = -2; dx <= 2; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    const float dn = r_nb[x + dx];
+                    if (dn > 0.0f && dn < d - std::max(0.35f, 0.10f * dn)) {
+                        closer_cnt++;
+                        if (dx < 0) has_left = true;
+                        if (dx > 0) has_right = true;
+                        if (dy < 0) has_top = true;
+                        if (dy > 0) has_bottom = true;
+                    }
+                }
+            }
+            if ((closer_cnt >= 3 && ((has_left && has_right) || (has_top && has_bottom))) || closer_cnt >= 10) {
+                dst_row[x] = 0.0f;
+            }
+        }
+    }
+
+    // 生成融合深度图 fused_depth: 以 Planar 硬遮挡深度为基础，叠加前景可见的 5cm 全局地图点与在线稀疏深度
+    view.fused_depth = view.planar_depth.clone();
+    for (int y = 0; y < H; ++y) {
+        const float* mptr = view.map_depth.ptr<float>(y);
+        float* fptr = view.fused_depth.ptr<float>(y);
+        for (int x = 0; x < W; ++x) {
+            float md = mptr[x];
+            if (md > 0.0f && (fptr[x] == 0.0f || md < fptr[x])) {
+                fptr[x] = md;
             }
         }
     }
@@ -817,8 +876,9 @@ std::vector<InitialSubGaussian> NDTAnchorMap::SpawnInitialGaussians(std::vector<
                 float pd = view.planar_depth.ptr<float>(iv)[iu];
                 if (pd > 0.0f && static_cast<float>(d) > pd + static_cast<float>(opt_.occ_depth_tol)) continue;
                 // 稀疏雷达（如 Mid-360）Planar 空洞处使用 PromptDA 稠密深度做防穿墙兜底校验
-                if (pd <= 0.0f && !view.promptda_sparse.empty()) {
-                    float pda_d = view.promptda_sparse.ptr<float>(iv)[iu];
+                const cv::Mat& pda_ref = !view.promptda_map.empty() ? view.promptda_map : view.promptda_sparse;
+                if (pd <= 0.0f && !pda_ref.empty()) {
+                    float pda_d = pda_ref.ptr<float>(iv)[iu];
                     if (pda_d > 0.2f && static_cast<float>(d) > pda_d + std::max(0.35f, 0.12f * pda_d)) continue;
                 }
 
@@ -869,10 +929,13 @@ std::vector<InitialSubGaussian> NDTAnchorMap::SpawnInitialGaussians(std::vector<
 #pragma omp parallel for schedule(dynamic)
         for (int ti = 0; ti < n_train; ++ti) {
             const auto& view = views[train_indices[ti]];
-            // 方案 A：优先使用经过鲁棒米制对齐的 PromptDA-Large 深度，其次回退 SPNet
-            const cv::Mat& comp = !view.promptda_sparse.empty()
-                                      ? view.promptda_sparse
-                                      : (!view.completed_sparse.empty() ? view.completed_sparse : view.completed_fused);
+            // 方案 A：优先使用离线 5cm 全局地图驱动的 PromptDA-Large 深度，其次回退在线滑窗版/SPNet
+            const cv::Mat& comp =
+                !view.promptda_map.empty()
+                    ? view.promptda_map
+                    : (!view.promptda_sparse.empty()
+                           ? view.promptda_sparse
+                           : (!view.completed_sparse.empty() ? view.completed_sparse : view.completed_fused));
             if (comp.empty()) continue;
 
             cv::Mat dgx, dgy, dedge;
@@ -887,22 +950,24 @@ std::vector<InitialSubGaussian> NDTAnchorMap::SpawnInitialGaussians(std::vector<
                     int y1 = std::min(y0 + ps, view.height);
                     int x1 = std::min(x0 + ps, view.width);
 
-                    // 若该 patch 已有 Planar 或 Fused 深度覆盖，跳过，不污染雷达已知区域
-                    bool has_lidar = false;
+                    // 若该 patch 已有 >=25% 像素被 Planar/Fused 雷达深度覆盖，跳过，不污染雷达已知区域；
+                    // 稀疏 16 线雷达的线间空洞允许在非雷达像素处补充 Free 高斯
+                    const int patch_px = (y1 - y0) * (x1 - x0);
+                    int lidar_px = 0;
                     float best_d = 1e9f;
                     int bx = -1, by = -1;
-                    for (int y = y0; y < y1 && !has_lidar; ++y) {
+                    for (int y = y0; y < y1; ++y) {
                         const float* fptr = view.fused_depth.ptr<float>(y);
                         const float* cptr = comp.ptr<float>(y);
                         const float* eptr = dedge.ptr<float>(y);
                         for (int x = x0; x < x1; ++x) {
                             if (fptr[x] > 0.0f) {
-                                has_lidar = true;
-                                break;
+                                lidar_px++;
+                                continue;
                             }
                             float cd = cptr[x];
                             if (cd > static_cast<float>(opt_.min_depth) &&
-                                cd < static_cast<float>(opt_.completion_max_depth) && eptr[x] < 0.25f) {
+                                cd < static_cast<float>(opt_.completion_max_depth) && eptr[x] < 0.30f) {
                                 if (cd < best_d) {
                                     best_d = cd;
                                     bx = x;
@@ -911,11 +976,11 @@ std::vector<InitialSubGaussian> NDTAnchorMap::SpawnInitialGaussians(std::vector<
                             }
                         }
                     }
-                    if (has_lidar || bx < 0) continue;
+                    if (lidar_px * 4 >= patch_px || bx < 0) continue;
 
                     Eigen::Vector3d pc((bx - view.cx) * best_d / view.fx, (by - view.cy) * best_d / view.fy, best_d);
                     Eigen::Vector3d pw = view.R_wc * pc + view.t_wc;
-                    double s = std::clamp(0.8 * static_cast<double>(ps) * best_d / focal, 0.03, 0.35);
+                    double s = std::clamp(0.85 * static_cast<double>(ps) * best_d / focal, 0.025, 0.30);
 
                     InitialSubGaussian g;
                     g.parent_ndt_id = -1;
@@ -923,12 +988,12 @@ std::vector<InitialSubGaussian> NDTAnchorMap::SpawnInitialGaussians(std::vector<
                     g.pos_world = pw;
                     g.color_rgb = SampleBilinearRGB(view.image_bgr, bx, by);
                     g.scale = Eigen::Vector3d(s, s, s);
-                    g.opacity = 0.25f;
+                    g.opacity = 0.40f;
                     local_out.push_back(std::move(g));
                 }
             }
         }
-        // 空间 8cm 网格去重：防止多视角在稀疏雷达盲区堆叠重复的模糊 Free 高斯
+        // 空间 5cm 网格去重：在保持高细节密度的同时防止多视角盲区堆叠重复高斯
         struct FreeKey {
             int ix, iy, iz;
             bool operator==(const FreeKey& o) const { return ix == o.ix && iy == o.iy && iz == o.iz; }
@@ -941,7 +1006,7 @@ std::vector<InitialSubGaussian> NDTAnchorMap::SpawnInitialGaussians(std::vector<
                 return h1 ^ (h2 * 2654435761u) ^ (h3 * 40503u);
             }
         };
-        const double inv_free_res = 1.0 / 0.08;
+        const double inv_free_res = 1.0 / 0.05;
         std::unordered_map<FreeKey, InitialSubGaussian, FreeKeyHash> dedup_free;
         dedup_free.reserve(65536);
         for (auto& chunk : free_per_view) {
@@ -1100,6 +1165,103 @@ void NDTAnchorMap::SaveStage1SPNetVsPromptDAVis(const OfflineView& view, const s
     // Panel 6: Depth Gradient (Edge Sharpness) of PromptDA (Sparse Prompt)
     cv::Mat p6 = depth_edge_vis(!view.promptda_sparse.empty() ? view.promptda_sparse : view.promptda_fused);
     DrawPanelTitle(p6, "6. PromptDA-Large Depth Edges (Sobel)", "Bright = sharp depth discontinuity");
+
+    cv::Mat row1, row2, grid;
+    cv::hconcat(std::vector<cv::Mat>{p1, p2, p3}, row1);
+    cv::hconcat(std::vector<cv::Mat>{p4, p5, p6}, row2);
+    cv::vconcat(row1, row2, grid);
+    cv::imwrite(out_path, grid);
+}
+
+void NDTAnchorMap::SaveStage1MapVsWindowDepthVis(const OfflineView& view, const std::string& out_path,
+                                                 double max_vis_depth) {
+    const int W = view.width;
+    const int H = view.height;
+    const float max_d = static_cast<float>(max_vis_depth);
+
+    auto valid_ratio = [&](const cv::Mat& m) -> double {
+        if (m.empty()) return 0.0;
+        int cnt = 0;
+        for (int y = 0; y < m.rows; ++y) {
+            const float* ptr = m.ptr<float>(y);
+            for (int x = 0; x < m.cols; ++x) {
+                if (ptr[x] > 0.0f) cnt++;
+            }
+        }
+        return static_cast<double>(cnt) / static_cast<double>(m.rows * m.cols);
+    };
+
+    auto compute_metrics = [&](const cv::Mat& pred, const cv::Mat& gt) -> std::string {
+        if (pred.empty() || gt.empty()) return "N/A";
+        double sum_abs = 0.0, sum_sq = 0.0;
+        int cnt = 0;
+        for (int y = 0; y < H; ++y) {
+            const float* pptr = pred.ptr<float>(y);
+            const float* gptr = gt.ptr<float>(y);
+            for (int x = 0; x < W; ++x) {
+                float g = gptr[x];
+                float p = pptr[x];
+                if (g > 0.3f && g < max_d && p > 0.1f && std::isfinite(p)) {
+                    double e = std::abs(static_cast<double>(p) - static_cast<double>(g));
+                    sum_abs += e;
+                    sum_sq += e * e;
+                    cnt++;
+                }
+            }
+        }
+        if (cnt == 0) return "N/A";
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(3) << "vs 5cm Map: MAE=" << (sum_abs / cnt)
+            << "m, RMSE=" << std::sqrt(sum_sq / cnt) << "m";
+        return oss.str();
+    };
+
+    // Panel 1: Original RGB
+    cv::Mat p1 = view.image_bgr.clone();
+    DrawPanelTitle(p1, "1. Original RGB (" + view.image_name + ")",
+                   "Range: 0-" + std::to_string(static_cast<int>(max_d)) + "m");
+
+    // Panel 2: Old Online Sliding-Window Sparse Depth (raw 1px + 2x2 dilate for fair display)
+    cv::Mat win_vis = view.sparse_depth.clone();
+    if (!win_vis.empty()) {
+        cv::Mat k = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(2, 2));
+        cv::dilate(win_vis, win_vis, k);
+    }
+    cv::Mat p2 = win_vis.empty() ? cv::Mat(H, W, CV_8UC3, cv::Scalar(20, 20, 20)) : ColorizeDepth(win_vis, max_d);
+    DrawPanelTitle(p2, "2. Old Online Sliding-Window Depth",
+                   "Raw coverage: " + FormatPct(valid_ratio(view.sparse_depth)) + " (2x2 vis)");
+
+    // Panel 3: New Offline 5cm Global Map Projected Depth (Anti-See-Through, same 2x2 vis)
+    cv::Mat map_vis = view.map_depth.clone();
+    if (!map_vis.empty()) {
+        cv::Mat k = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(2, 2));
+        cv::dilate(map_vis, map_vis, k);
+    }
+    cv::Mat p3 = map_vis.empty() ? cv::Mat(H, W, CV_8UC3, cv::Scalar(20, 20, 20)) : ColorizeDepth(map_vis, max_d);
+    DrawPanelTitle(p3, "3. New 5cm Global Map Depth (Anti-See-Through)",
+                   "Raw coverage: " + FormatPct(valid_ratio(view.map_depth)) + " (2x2 vis)");
+
+    // Panel 4: PromptDA (Old Window Input)
+    cv::Mat p4 = view.promptda_sparse.empty() ? cv::Mat(H, W, CV_8UC3, cv::Scalar(25, 25, 25))
+                                              : ColorizeDepth(view.promptda_sparse, max_d);
+    DrawPanelTitle(p4, "4. PromptDA-Large (Old Window Input)",
+                   compute_metrics(view.promptda_sparse, view.map_depth));
+
+    // Panel 5: PromptDA (New 5cm Global Map Input)
+    cv::Mat p5 = view.promptda_map.empty() ? cv::Mat(H, W, CV_8UC3, cv::Scalar(25, 25, 25))
+                                           : ColorizeDepth(view.promptda_map, max_d);
+    DrawPanelTitle(p5, "5. PromptDA-Large (New 5cm Map Input)",
+                   compute_metrics(view.promptda_map, view.map_depth));
+
+    // Panel 6: Abs Depth Diff |PromptDA(Map) - PromptDA(Window)| (0-3m)
+    cv::Mat p6(H, W, CV_8UC3, cv::Scalar(25, 25, 25));
+    if (!view.promptda_map.empty() && !view.promptda_sparse.empty()) {
+        cv::Mat diff_m, u8;
+        cv::absdiff(view.promptda_map, view.promptda_sparse, diff_m);
+        diff_m.convertTo(u8, CV_8UC1, 255.0 / 3.0);
+        cv::applyColorMap(u8, p6, cv::COLORMAP_INFERNO);
+    }
+    DrawPanelTitle(p6, "6. Abs Depth Diff |Map - Window| (0-3m)", "Bright = regions corrected by 5cm global map");
 
     cv::Mat row1, row2, grid;
     cv::hconcat(std::vector<cv::Mat>{p1, p2, p3}, row1);

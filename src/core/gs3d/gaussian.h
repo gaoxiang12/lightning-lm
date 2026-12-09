@@ -163,6 +163,12 @@ class GaussianModel {
     int skybox_radius_;
 
     int offline_max_gaussians_ = 650000;
+    double offline_min_passes_per_view_ = 55.0;
+    int offline_max_total_iters_ = 150000;
+    int offline_batch_size_ = 2;
+    double offline_spatial_block_size_ = 35.0;
+    double offline_hard_view_ratio_ = 0.25;
+    int offline_eval_interval_ = 0;
     bool refine_extrinsic_ = true;
     bool refine_cam_poses_ = true;
     double extrinsic_lr_ = 0.0005;
@@ -208,7 +214,8 @@ class GaussianModel {
 
 void extend(const std::shared_ptr<Dataset>& dataset, std::shared_ptr<GaussianModel>& pc);
 double optimize(const std::shared_ptr<Dataset>& dataset, std::shared_ptr<GaussianModel>& pc);
-void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr<GaussianModel>& pc, int total_iters);
+void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr<GaussianModel>& pc, int total_iters,
+                        const std::string& save_path = "");
 void evaluateVisualQuality(const std::shared_ptr<Dataset>& dataset, std::shared_ptr<GaussianModel>& pc,
                            const std::string& result_path, const std::string& lpips_path,
                            bool save_render_images = true);

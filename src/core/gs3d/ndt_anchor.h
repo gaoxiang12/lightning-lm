@@ -43,6 +43,7 @@ struct NDTAnchor {
 
     int num_pts = 0;
     std::vector<Eigen::Vector3d> pts_world;                // 保留的体素内点（用于 Linear/Volumetric 初始化）
+    std::vector<Eigen::Vector3f> map_pts_local;            // 全部 5cm 全局地图点相对 mu 的局部浮点偏移（用于离线视锥深度投影）
 };
 
 struct OfflineView {
@@ -60,14 +61,16 @@ struct OfflineView {
     Eigen::Matrix<double, 6, 1> cam_twist = Eigen::Matrix<double, 6, 1>::Zero();
 
     cv::Mat image_bgr;           // CV_8UC3 去畸变原图
-    cv::Mat sparse_depth;        // CV_32FC1 原始滑窗雷达稀疏深度图
+    cv::Mat sparse_depth;        // CV_32FC1 原始在线滑窗雷达稀疏深度图
+    cv::Mat map_depth;           // CV_32FC1 离线 5cm 全局地图防穿墙投影深度图
     cv::Mat planar_depth;        // CV_32FC1 0.5m Planar NDT 硬遮挡连续深度图
     cv::Mat planar_vid;          // CV_32SC1 每个像素命中的 Planar NDT ID (-1 表示未命中)
     cv::Mat fused_depth;         // CV_32FC1 Planar NDT + 前景可见点云融合深度图
     cv::Mat ndt_class_vis;       // CV_8UC3  NDT 分类投影可视化图 (仅对抽样帧生成)
     cv::Mat completed_sparse;    // CV_32FC1 SPNet 深度补全结果 (输入 sparse_depth)
     cv::Mat completed_fused;     // CV_32FC1 SPNet 深度补全结果 (输入 fused_depth)
-    cv::Mat promptda_sparse;     // CV_32FC1 PromptDA 深度补全结果 (输入 sparse_depth 低分稠密 prompt)
+    cv::Mat promptda_sparse;     // CV_32FC1 PromptDA 深度补全结果 (输入在线滑窗 sparse_depth)
+    cv::Mat promptda_map;        // CV_32FC1 PromptDA 深度补全结果 (输入离线 5cm 全局地图 map_depth)
     cv::Mat promptda_fused;      // CV_32FC1 PromptDA 深度补全结果 (输入 fused_depth 低分稠密 prompt)
 };
 
@@ -151,6 +154,10 @@ class NDTAnchorMap {
     /// 导出 SPNet vs PromptDA 同帧深度补全对比拼图（附对 LiDAR 稀疏真值的 MAE/RMSE 定量指标）
     static void SaveStage1SPNetVsPromptDAVis(const OfflineView& view, const std::string& out_path,
                                              double max_vis_depth);
+
+    /// 导出在线滑窗稀疏深度 vs 离线 5cm 全局地图防穿墙投影深度 + PromptDA 补全对比拼图
+    static void SaveStage1MapVsWindowDepthVis(const OfflineView& view, const std::string& out_path,
+                                              double max_vis_depth);
 
     /// 导出阶段一初始子高斯分布覆盖 + Iter-0 渲染对比图
     static void SaveStage1InitAndRenderVis(const OfflineView& view,
