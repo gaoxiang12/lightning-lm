@@ -71,6 +71,7 @@ struct GSParams {
     int ndt_max_gs_per_planar = 64;
     int ndt_max_pts_per_volumetric = 24;
     bool ndt_add_completion_free_gs = true;
+    bool ndt_use_map_depth = true;               // true: 离线 5cm 全局地图防穿墙投影喂给 PromptDA; false: 旧在线滑窗稀疏深度
     double ndt_completion_max_depth = 35.0;
     int offline_total_iters = 5000;
     double offline_min_passes_per_view = 55.0;   // <= 0: disable auto-scaling; > 0: guarantee at least K passes/view
@@ -149,6 +150,7 @@ struct GSParams {
         if (gs["ndt_max_gs_per_planar"]) ndt_max_gs_per_planar = gs["ndt_max_gs_per_planar"].as<int>();
         if (gs["ndt_max_pts_per_volumetric"]) ndt_max_pts_per_volumetric = gs["ndt_max_pts_per_volumetric"].as<int>();
         if (gs["ndt_add_completion_free_gs"]) ndt_add_completion_free_gs = gs["ndt_add_completion_free_gs"].as<bool>();
+        if (gs["ndt_use_map_depth"]) ndt_use_map_depth = gs["ndt_use_map_depth"].as<bool>();
         if (gs["ndt_completion_max_depth"]) ndt_completion_max_depth = gs["ndt_completion_max_depth"].as<double>();
         if (gs["offline_total_iters"]) offline_total_iters = gs["offline_total_iters"].as<int>();
         if (gs["offline_min_passes_per_view"])

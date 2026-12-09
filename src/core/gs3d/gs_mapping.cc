@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <mutex>
 #include <unordered_map>
@@ -247,6 +248,39 @@ struct GSMapping::Impl {
             return;
         }
 
+        // 导出全部相机位姿与内参（cameras.json），便于后续离线贴图/混合渲染/可视化复用已有建图结果
+        {
+            std::filesystem::create_directories(save_path);
+            std::ofstream ofs(save_path + "/cameras.json");
+            if (ofs.is_open()) {
+                ofs << std::setprecision(10) << "[\n";
+                for (size_t vi = 0; vi < views.size(); ++vi) {
+                    const auto& v = views[vi];
+                    ofs << "  {\"frame_idx\":" << v.frame_idx
+                        << ",\"image_name\":\"" << v.image_name << "\""
+                        << ",\"is_train\":" << (v.is_train ? "true" : "false")
+                        << ",\"timestamp\":" << v.timestamp
+                        << ",\"width\":" << v.width << ",\"height\":" << v.height
+                        << ",\"fx\":" << v.fx << ",\"fy\":" << v.fy
+                        << ",\"cx\":" << v.cx << ",\"cy\":" << v.cy
+                        << ",\"R_wc\":[";
+                    for (int r = 0; r < 3; ++r) {
+                        for (int c = 0; c < 3; ++c) {
+                            ofs << v.R_wc(r, c) << ((r == 2 && c == 2) ? "" : ",");
+                        }
+                    }
+                    ofs << "],\"t_wc\":[" << v.t_wc(0) << "," << v.t_wc(1) << "," << v.t_wc(2) << "]"
+                        << ",\"cam_twist\":[";
+                    for (int k = 0; k < 6; ++k) {
+                        ofs << v.cam_twist(k) << (k == 5 ? "" : ",");
+                    }
+                    ofs << "]}" << (vi + 1 < views.size() ? ",\n" : "\n");
+                }
+                ofs << "]\n";
+                LOG(INFO) << "[GS3D-NDT] Exported " << views.size() << " camera poses to " << save_path << "/cameras.json";
+            }
+        }
+
         // 均匀抽取阶段一可视化帧索引
         std::vector<int> vis_view_indices;
         if (params_.save_stage1_vis && params_.stage1_vis_num_frames > 0) {
@@ -301,14 +335,21 @@ struct GSMapping::Impl {
                     cv::cvtColor(view.image_bgr, image_rgb, cv::COLOR_BGR2RGB);
                     image_rgb.convertTo(image_rgb, CV_32FC3, 1.0f / 255.0f);
 
-                    const cv::Mat& pda_input = !view.map_depth.empty() ? view.map_depth : view.sparse_depth;
-                    if (!pda_input.empty()) {
-                        view.promptda_map = promptda_completer.complete(image_rgb, pda_input);
-                        pda_cnt++;
-                    }
-                    if (is_vis_view[vi] && !view.sparse_depth.empty()) {
-                        view.promptda_sparse = promptda_completer.complete(image_rgb, view.sparse_depth);
-                        pda_cnt++;
+                    if (params_.ndt_use_map_depth) {
+                        const cv::Mat& pda_input = !view.map_depth.empty() ? view.map_depth : view.sparse_depth;
+                        if (!pda_input.empty()) {
+                            view.promptda_map = promptda_completer.complete(image_rgb, pda_input);
+                            pda_cnt++;
+                        }
+                        if (is_vis_view[vi] && !view.sparse_depth.empty()) {
+                            view.promptda_sparse = promptda_completer.complete(image_rgb, view.sparse_depth);
+                            pda_cnt++;
+                        }
+                    } else {
+                        if (!view.sparse_depth.empty()) {
+                            view.promptda_sparse = promptda_completer.complete(image_rgb, view.sparse_depth);
+                            pda_cnt++;
+                        }
                     }
                     if (is_vis_view[vi] && !view.fused_depth.empty()) {
                         view.promptda_fused = promptda_completer.complete(image_rgb, view.fused_depth);
@@ -405,6 +446,7 @@ struct GSMapping::Impl {
             cv::Mat gt_bgr;
             cv::Mat iter0_bgr;
             cv::Mat aligned_depth;
+            cv::Mat map_depth_gt;
             std::shared_ptr<Camera> cam;
         };
         std::vector<VisSnapshot> stage2_snapshots;
@@ -458,6 +500,7 @@ struct GSMapping::Impl {
                                              ? v.promptda_map.clone()
                                              : (!v.promptda_sparse.empty() ? v.promptda_sparse.clone()
                                                                            : v.planar_depth.clone());
+                    snap.map_depth_gt = v.map_depth.clone();
                     snap.cam = cam_it->second;
                     stage2_snapshots.push_back(std::move(snap));
                 }
@@ -514,6 +557,8 @@ struct GSMapping::Impl {
                 }
             };
 
+            double total_dep_abs = 0.0, total_dep_sq = 0.0;
+            int64_t total_dep_cnt = 0;
             for (const auto& snap : stage2_snapshots) {
                 auto render_pkg = render(snap.cam, gaussians_, bg, gaussians_->apply_exposure_, false, 1.0f,
                                          torch::Tensor(), snap.cam->exposure_3x4_);
@@ -532,6 +577,37 @@ struct GSMapping::Impl {
 
                 torch::Tensor dep_cpu = r_dep.to(torch::kCPU).contiguous();
                 cv::Mat final_depth(H, W, CV_32FC1, dep_cpu.data_ptr<float>());
+
+                // Compute 3D geometric accuracy of final rendered 3DGS depth vs real 5cm LiDAR map_depth
+                std::string dep_metric_str = "Tightly-coupled NDT-Anchored geometry";
+                float max_d = static_cast<float>(params_.ndt_completion_max_depth);
+                if (!snap.map_depth_gt.empty() && snap.map_depth_gt.rows == H && snap.map_depth_gt.cols == W) {
+                    double s_abs = 0.0, s_sq = 0.0;
+                    int cnt = 0;
+                    for (int y = 0; y < H; ++y) {
+                        const float* pptr = final_depth.ptr<float>(y);
+                        const float* gptr = snap.map_depth_gt.ptr<float>(y);
+                        for (int x = 0; x < W; ++x) {
+                            float g = gptr[x];
+                            float p = pptr[x];
+                            if (g > 0.3f && g < max_d && p > 0.1f && std::isfinite(p)) {
+                                double e = std::abs(static_cast<double>(p) - static_cast<double>(g));
+                                s_abs += e;
+                                s_sq += e * e;
+                                cnt++;
+                            }
+                        }
+                    }
+                    if (cnt > 0) {
+                        total_dep_abs += s_abs;
+                        total_dep_sq += s_sq;
+                        total_dep_cnt += cnt;
+                        std::ostringstream doss;
+                        doss << std::fixed << std::setprecision(3) << "vs 5cm LiDAR: MAE=" << (s_abs / cnt)
+                             << "m | RMSE=" << std::sqrt(s_sq / cnt) << "m";
+                        dep_metric_str = doss.str();
+                    }
+                }
 
                 cv::Mat abs_diff_bgr, abs_gray, err_heat;
                 cv::absdiff(final_bgr, snap.gt_bgr, abs_diff_bgr);
@@ -552,11 +628,12 @@ struct GSMapping::Impl {
                 draw_title(p3, "3. Final Trained Render (" + std::to_string(params_.offline_total_iters) + " iters)",
                            oss.str());
 
-                float max_d = static_cast<float>(params_.ndt_completion_max_depth);
                 cv::Mat p4 = NDTAnchorMap::ColorizeDepth(snap.aligned_depth, max_d);
-                draw_title(p4, "4. PromptDA-Large Aligned Depth", "Supervision target (0-" + std::to_string(int(max_d)) + "m)");
+                draw_title(p4, "4. PromptDA-Large Aligned Depth",
+                           std::string(params_.ndt_use_map_depth ? "5cm Map Prompt" : "Old Window Prompt") + " (0-" +
+                               std::to_string(int(max_d)) + "m)");
                 cv::Mat p5 = NDTAnchorMap::ColorizeDepth(final_depth, max_d);
-                draw_title(p5, "5. Final 3DGS Rendered Depth", "Tightly-coupled NDT-Anchored geometry");
+                draw_title(p5, "5. Final 3DGS Rendered Depth", dep_metric_str);
                 cv::Mat p6 = err_heat;
                 draw_title(p6, "6. Abs RGB Error (x4 amplified)", "Dark = accurate, bright = residual");
 
@@ -569,6 +646,12 @@ struct GSMapping::Impl {
                 ss << vis2_dir << "/frame_" << std::setw(4) << std::setfill('0') << snap.frame_idx
                    << "_final_compare.jpg";
                 cv::imwrite(ss.str(), grid);
+            }
+            if (total_dep_cnt > 0) {
+                LOG(INFO) << "[GS3D-NDT] Final 3DGS Rendered Depth vs 5cm LiDAR (" << stage2_snapshots.size()
+                          << " views, " << total_dep_cnt << " pts) | MAE=" << std::fixed << std::setprecision(3)
+                          << (total_dep_abs / total_dep_cnt) << " m | RMSE=" << std::sqrt(total_dep_sq / total_dep_cnt)
+                          << " m";
             }
             LOG(INFO) << "[GS3D-NDT] Saved " << stage2_snapshots.size() << " Stage-2 comparison sheets to " << vis2_dir;
         }

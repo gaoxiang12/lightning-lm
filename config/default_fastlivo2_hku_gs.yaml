@@ -167,6 +167,7 @@ gs3d:
   ndt_max_gs_per_planar: 64
   ndt_max_pts_per_volumetric: 24
   ndt_add_completion_free_gs: true
+  ndt_use_map_depth: true      # 使用离线 5cm 全局地图防穿墙投影深度作为 PromptDA 输入与几何参考
   ndt_completion_max_depth: 35.0
   offline_total_iters: 15000
   offline_min_passes_per_view: 55.0   # 大场景自适应保底单图访问轮数（小场景自动沿用 offline_total_iters）
