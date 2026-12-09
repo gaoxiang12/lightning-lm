@@ -1366,14 +1366,12 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
     constexpr float kLambdaFlat = 0.012f;
     constexpr float kBetaEdge = 0.8f;
     constexpr float kLambdaGrad = 0.05f;
-
     // ADC interval = ~2 full passes through the scene (never truncated below n_cams on large maps!)
     const int kDensifyIntervalViews =
         std::clamp(n_cams * 2, 500, std::max(1000, actual_target_views / 10));
     const int kDensifyStartViews = std::max(500, kDensifyIntervalViews);
     const int kDensifyUntilViews = static_cast<int>(actual_target_views * 0.65);
     int next_densify_views = kDensifyStartViews;
-
     const int64_t kMaxGaussians = static_cast<int64_t>(pc->offline_max_gaussians_);  // <= 0: unlimited
     const int64_t kMaxAddPerRound = (kMaxGaussians > 0) ? 50000 : 0;                 // 0: unlimited per round
     constexpr float kGradThresh = 0.00017f;

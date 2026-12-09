@@ -6,6 +6,7 @@
 #include <glog/logging.h>
 #include <yaml-cpp/yaml.h>
 
+#include "common/options.h"
 #include "core/system/slam.h"
 #include "ui/pangolin_window.h"
 #include "utils/timer.h"
@@ -16,7 +17,9 @@
 
 DEFINE_string(input_bag, "", "输入数据包");
 DEFINE_string(config, "./config/default.yaml", "配置文件");
-DEFINE_string(map_path, "", "输出地图目录（留空则默认 ./data/new_map/）");
+DEFINE_string(map_path, "", "输出地图目录（留空则优先使用 --output_dir 或配置 system.map_path）");
+DEFINE_string(output_dir, "", "地图保存目录（为空时优先使用配置文件 system.map_path，否则为 ./data/new_map/）");
+DEFINE_int32(max_keyframes, 0, "最多处理的关键帧数（<=0 表示处理整个数据包）");
 
 /// 运行一个LIO前端，带可视化
 int main(int argc, char** argv) {
@@ -54,6 +57,7 @@ int main(int argc, char** argv) {
     std::string livox_topic = "/livox/lidar";
     std::string image_topic = "";
     bool image_compressed = false;
+    std::string save_path = !FLAGS_map_path.empty() ? FLAGS_map_path : FLAGS_output_dir;
     {
         YAML::Node cfg = YAML::LoadFile(FLAGS_config);
         if (cfg["common"]["livox_lidar_topic"]) {
@@ -64,6 +68,9 @@ int main(int argc, char** argv) {
         }
         if (cfg["common"]["image_compressed"]) {
             image_compressed = cfg["common"]["image_compressed"].as<bool>();
+        }
+        if (save_path.empty() && cfg["system"] && cfg["system"]["map_path"]) {
+            save_path = cfg["system"]["map_path"].as<std::string>();
         }
     }
 
@@ -79,12 +86,24 @@ int main(int argc, char** argv) {
         .AddPointCloud2Handle(lidar_topic,
                               [&slam](sensor_msgs::msg::PointCloud2::SharedPtr msg) {
                                   slam.ProcessLidar(msg);
+                                  if (FLAGS_max_keyframes > 0 &&
+                                      slam.GetKeyframeCount() >= static_cast<size_t>(FLAGS_max_keyframes)) {
+                                      LOG(INFO) << "Reached max_keyframes=" << FLAGS_max_keyframes
+                                                << ", stopping bag playback.";
+                                      lightning::debug::flg_exit = true;
+                                  }
                                   return true;
                               })
         /// livox 的处理
         .AddLivoxCloudHandle(livox_topic,
                              [&slam](livox_ros_driver2::msg::CustomMsg::SharedPtr cloud) {
                                  slam.ProcessLidar(cloud);
+                                 if (FLAGS_max_keyframes > 0 &&
+                                     slam.GetKeyframeCount() >= static_cast<size_t>(FLAGS_max_keyframes)) {
+                                     LOG(INFO) << "Reached max_keyframes=" << FLAGS_max_keyframes
+                                               << ", stopping bag playback.";
+                                     lightning::debug::flg_exit = true;
+                                 }
                                  return true;
                              });
 
@@ -103,8 +122,9 @@ int main(int argc, char** argv) {
     }
 
     rosbag.Go();
+    lightning::debug::flg_exit = false;
 
-    slam.SaveMap(FLAGS_map_path);
+    slam.SaveMap(save_path);
     Timer::PrintAll();
 
     LOG(INFO) << "done";

@@ -38,6 +38,7 @@ class LidarCamSync {
         double cx = 313.456795;
         double cy = 261.399612;
         double d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0, d4 = 0.0;
+        std::string camera_model = "pinhole";  // "pinhole" (radtan) or "kb4" / "fisheye"
 
         /// 相机到 IMU 外参 T_imu_cam (p_imu = R_ic * p_cam + t_ic)
         Mat3d R_imu_cam = Mat3d::Identity();
@@ -49,6 +50,7 @@ class LidarCamSync {
         /// 投影与采样参数
         int depth_window_scans = 5;   // 用最近几帧去畸变点云投影稀疏深度图
         int lidar_skip = 10;          // 点云着色下采样步长
+        int image_skip = 1;           // 输入图像抽帧步长（>=1，大包可设 3~5 控制内存）
         double min_depth = 0.1;       // 最小有效深度 (m)
         double max_depth = 60.0;      // 最大有效深度 (m)
         double start_delay = 1.0;     // LIO 初始化后延迟多少秒开始产出 GSFrame
@@ -92,6 +94,7 @@ class LidarCamSync {
 
     mutable std::mutex mutex_;
     double first_scan_time_ = -1.0;
+    size_t image_count_ = 0;
     std::deque<TimedPose> pose_buf_;
     std::deque<TimedScan> scan_buf_;
     std::deque<ImageFrame::Ptr> img_buf_;

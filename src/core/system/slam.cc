@@ -16,6 +16,8 @@
 
 #include <yaml-cpp/yaml.h>
 #include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <opencv2/opencv.hpp>
 
 namespace lightning {
@@ -240,14 +242,40 @@ void SlamSystem::SaveMap(const std::string& path) {
     auto global_map = lio_->GetGlobalMap(!options_.with_loop_closing_);
     // auto global_map_raw = lio_->GetGlobalMap(!options_.with_loop_closing_, false, 0.1);
 
+    const auto& all_kfs = lio_->GetAllKeyframes();
+    if (all_kfs.empty() || !global_map || global_map->empty()) {
+        LOG(ERROR) << "No keyframes or empty global map, skip saving.";
+        return;
+    }
+
     TiledMap::Options tm_options;
     tm_options.map_path_ = save_path;
 
     TiledMap tm(tm_options);
-    SE3 start_pose = lio_->GetAllKeyframes().front()->GetOptPose();
+    SE3 start_pose = all_kfs.front()->GetOptPose();
     tm.ConvertFromFullPCD(global_map, start_pose, save_path);
 
     pcl::io::savePCDFileBinaryCompressed(save_path + "/global.pcd", *global_map);
+
+    // 导出 TUM 格式轨迹（timestamp x y z qx qy qz qw）便于精度评测
+    {
+        std::ofstream f_opt(save_path + "/traj_opt.txt");
+        std::ofstream f_lio(save_path + "/traj_lio.txt");
+        f_opt << std::fixed << std::setprecision(9);
+        f_lio << std::fixed << std::setprecision(9);
+        for (const auto& kf : all_kfs) {
+            if (!kf) continue;
+            const double ts = kf->GetState().timestamp_;
+            auto write_pose = [&](std::ofstream& out, const SE3& pose) {
+                const Vec3d t = pose.translation();
+                const Quatd q = pose.unit_quaternion();
+                out << ts << " " << t.x() << " " << t.y() << " " << t.z() << " " << q.x() << " " << q.y() << " "
+                    << q.z() << " " << q.w() << "\n";
+            };
+            write_pose(f_opt, kf->GetOptPose());
+            write_pose(f_lio, kf->GetLIOPose());
+        }
+    }
     // pcl::io::savePCDFileBinaryCompressed(save_path + "/global_no_loop.pcd", *global_map_no_loop);
     // pcl::io::savePCDFileBinaryCompressed(save_path + "/global_raw.pcd", *global_map_raw);
 
@@ -319,6 +347,10 @@ void SlamSystem::SaveMap(const std::string& path) {
 #endif
 
     LOG(INFO) << "map saved";
+}
+
+size_t SlamSystem::GetKeyframeCount() const {
+    return lio_ ? lio_->GetAllKeyframes().size() : 0;
 }
 
 void SlamSystem::DispatchSyncedGSFrames() {

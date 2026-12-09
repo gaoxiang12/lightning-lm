@@ -82,6 +82,9 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
 
         bool use_imu_filter = yaml["fasterlio"]["imu_filter"].as<bool>();
         p_imu_->SetUseIMUFilter(use_imu_filter);
+        if (yaml["fasterlio"]["align_gravity"]) {
+            p_imu_->SetAlignGravity(yaml["fasterlio"]["align_gravity"].as<bool>());
+        }
         options_.proj_kfs_ = yaml["fasterlio"]["proj_kfs"].as<bool>();
 
     } catch (...) {
@@ -401,7 +404,17 @@ void LaserMapping::ProjectKFs(CloudPtr cloud, int size_limit) {
 }
 
 void LaserMapping::MakeKF() {
-    Keyframe::Ptr kf = std::make_shared<Keyframe>(kf_id_++, scan_undistort_, state_point_);
+    CloudPtr kf_cloud = scan_undistort_;
+    const bool has_extrinsic =
+        (offset_R_lidar_fixed_ - Mat3d::Identity()).norm() > 1e-6 || offset_t_lidar_fixed_.norm() > 1e-6;
+    if (has_extrinsic && scan_undistort_ && !scan_undistort_->empty()) {
+        kf_cloud.reset(new PointCloudType());
+        Mat4f T_il = Mat4f::Identity();
+        T_il.block<3, 3>(0, 0) = offset_R_lidar_fixed_.cast<float>();
+        T_il.block<3, 1>(0, 3) = offset_t_lidar_fixed_.cast<float>();
+        pcl::transformPointCloud(*scan_undistort_, *kf_cloud, T_il);
+    }
+    Keyframe::Ptr kf = std::make_shared<Keyframe>(kf_id_++, kf_cloud, state_point_);
 
     if (last_kf_) {
         /// opt pose 用之前的递推
