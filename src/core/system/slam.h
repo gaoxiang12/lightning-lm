@@ -86,6 +86,9 @@ class SlamSystem {
     /// 实时模式下的spin
     void Spin();
 
+    /// 返回当前已生成的关键帧数量
+    size_t GetKeyframeCount() const;
+
    private:
     /// ros端保存地图的实现
     void SaveMap(const SaveMapService::Request::SharedPtr request, SaveMapService::Response::SharedPtr response);

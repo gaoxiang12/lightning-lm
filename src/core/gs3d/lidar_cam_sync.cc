@@ -35,6 +35,7 @@ bool LidarCamSync::Init(const std::string& yaml_path) {
     if (cam["d2"]) opt_.d2 = cam["d2"].as<double>();
     if (cam["d3"]) opt_.d3 = cam["d3"].as<double>();
     if (cam["d4"]) opt_.d4 = cam["d4"].as<double>();
+    if (cam["camera_model"]) opt_.camera_model = cam["camera_model"].as<std::string>();
 
     if (cam["cam_to_imu_R"]) {
         auto r = cam["cam_to_imu_R"].as<std::vector<double>>();
@@ -62,6 +63,7 @@ bool LidarCamSync::Init(const std::string& yaml_path) {
 
     if (gs["depth_window_scans"]) opt_.depth_window_scans = gs["depth_window_scans"].as<int>();
     if (gs["lidar_skip"]) opt_.lidar_skip = gs["lidar_skip"].as<int>();
+    if (gs["image_skip"]) opt_.image_skip = std::max(1, gs["image_skip"].as<int>());
     if (gs["min_depth"]) opt_.min_depth = gs["min_depth"].as<double>();
     if (gs["start_delay"]) opt_.start_delay = gs["start_delay"].as<double>();
 
@@ -71,13 +73,20 @@ bool LidarCamSync::Init(const std::string& yaml_path) {
 
     if (has_distortion_) {
         cv::Mat K = (cv::Mat_<double>(3, 3) << opt_.fx, 0.0, opt_.cx, 0.0, opt_.fy, opt_.cy, 0.0, 0.0, 1.0);
-        cv::Mat D = (cv::Mat_<double>(1, 5) << opt_.d0, opt_.d1, opt_.d2, opt_.d3, opt_.d4);
-        cv::initUndistortRectifyMap(K, D, cv::Mat(), K, cv::Size(opt_.width, opt_.height), CV_16SC2, map1_, map2_);
+        if (opt_.camera_model == "kb4" || opt_.camera_model == "fisheye") {
+            cv::Mat D4 = (cv::Mat_<double>(4, 1) << opt_.d0, opt_.d1, opt_.d2, opt_.d3);
+            cv::fisheye::initUndistortRectifyMap(K, D4, cv::Mat::eye(3, 3, CV_64F), K,
+                                                 cv::Size(opt_.width, opt_.height), CV_16SC2, map1_, map2_);
+        } else {
+            cv::Mat D = (cv::Mat_<double>(1, 5) << opt_.d0, opt_.d1, opt_.d2, opt_.d3, opt_.d4);
+            cv::initUndistortRectifyMap(K, D, cv::Mat(), K, cv::Size(opt_.width, opt_.height), CV_16SC2, map1_, map2_);
+        }
     }
 
     initialized_ = true;
     LOG(INFO) << "LidarCamSync initialized: " << opt_.width << "x" << opt_.height
-              << ", undistort=" << has_distortion_ << ", time_offset=" << opt_.img_time_offset
+              << ", model=" << opt_.camera_model << ", undistort=" << has_distortion_
+              << ", image_skip=" << opt_.image_skip << ", time_offset=" << opt_.img_time_offset
               << ", lidar_skip=" << opt_.lidar_skip;
     return true;
 }
@@ -141,6 +150,9 @@ void LidarCamSync::AddScan(double timestamp, const CloudPtr& scan_undist_lidar, 
 
 void LidarCamSync::AddImage(const ImageFrame::Ptr& img) {
     if (!initialized_ || !img || img->image_.empty()) return;
+    if (opt_.image_skip > 1 && (image_count_++ % static_cast<size_t>(opt_.image_skip) != 0)) {
+        return;
+    }
 
     cv::Mat processed = img->image_;
     if (processed.cols != opt_.width || processed.rows != opt_.height) {

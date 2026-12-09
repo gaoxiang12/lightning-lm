@@ -1111,7 +1111,7 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
     constexpr float kLambdaGrad = 0.05f;
     const int kDensifyStart = 500;
     const int kDensifyInterval = 500;
-    const int kDensifyUntil = std::min(total_iters / 2, 7500);
+    const int kDensifyUntil = std::min(total_iters / 2, 15000);
     const int64_t kMaxGaussians = static_cast<int64_t>(pc->offline_max_gaussians_);  // <= 0: unlimited
     const int64_t kMaxAddPerRound = (kMaxGaussians > 0) ? 50000 : 0;  // 0: unlimited per round
     constexpr float kGradThresh = 0.00020f;
