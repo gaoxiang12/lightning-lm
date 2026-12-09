@@ -87,6 +87,19 @@ struct GSParams {
     double extrinsic_lr = 0.0005;
     double cam_pose_lr = 0.00025;
 
+    // Auto tour video export after 3DGS reconstruction
+    bool save_tour_video = true;
+    int tour_video_width = 960;
+    int tour_video_height = 720;
+    int tour_video_fps = 30;
+    double tour_video_fov = 65.0;
+    double tour_video_speed = 6.0;
+    double tour_video_max_sec = 45.0;
+    double tour_video_height_offset = 0.5;
+    double tour_video_smooth = 0.60;
+    bool tour_video_overlay_traj = true;
+    bool tour_video_minimap = true;
+
     bool LoadFromYaml(const YAML::Node& root) {
         if (!root["gs3d"]) {
             return false;
@@ -167,6 +180,18 @@ struct GSParams {
         if (gs["refine_cam_poses"]) refine_cam_poses = gs["refine_cam_poses"].as<bool>();
         if (gs["extrinsic_lr"]) extrinsic_lr = gs["extrinsic_lr"].as<double>();
         if (gs["cam_pose_lr"]) cam_pose_lr = gs["cam_pose_lr"].as<double>();
+
+        if (gs["save_tour_video"]) save_tour_video = gs["save_tour_video"].as<bool>();
+        if (gs["tour_video_width"]) tour_video_width = gs["tour_video_width"].as<int>();
+        if (gs["tour_video_height"]) tour_video_height = gs["tour_video_height"].as<int>();
+        if (gs["tour_video_fps"]) tour_video_fps = gs["tour_video_fps"].as<int>();
+        if (gs["tour_video_fov"]) tour_video_fov = gs["tour_video_fov"].as<double>();
+        if (gs["tour_video_speed"]) tour_video_speed = gs["tour_video_speed"].as<double>();
+        if (gs["tour_video_max_sec"]) tour_video_max_sec = gs["tour_video_max_sec"].as<double>();
+        if (gs["tour_video_height_offset"]) tour_video_height_offset = gs["tour_video_height_offset"].as<double>();
+        if (gs["tour_video_smooth"]) tour_video_smooth = gs["tour_video_smooth"].as<double>();
+        if (gs["tour_video_overlay_traj"]) tour_video_overlay_traj = gs["tour_video_overlay_traj"].as<bool>();
+        if (gs["tour_video_minimap"]) tour_video_minimap = gs["tour_video_minimap"].as<bool>();
 
         return true;
     }

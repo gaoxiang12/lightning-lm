@@ -7,13 +7,18 @@
 #include <torch/script.h>
 #include <glog/logging.h>
 #include <yaml-cpp/yaml.h>
+#include <opencv2/videoio.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <mutex>
+#include <sstream>
 #include <unordered_map>
 
 #include "core/gs3d/gaussian.h"
@@ -24,6 +29,335 @@
 #include "core/system/async_message_process.h"
 
 namespace lightning::gs3d {
+
+namespace {
+
+std::vector<double> GaussianSmooth1D(const std::vector<double>& arr, double sigma_m, double step_m) {
+    const int n = static_cast<int>(arr.size());
+    const double sigma_idx = sigma_m / std::max(1e-4, step_m);
+    if (sigma_idx < 0.35 || n < 5) return arr;
+    const int rad = std::min(n - 1, std::max(1, static_cast<int>(std::ceil(3.0 * sigma_idx))));
+    std::vector<double> w(2 * rad + 1);
+    double wsum = 0.0;
+    for (int k = -rad; k <= rad; ++k) {
+        double v = std::exp(-0.5 * (k / sigma_idx) * (k / sigma_idx));
+        w[k + rad] = v;
+        wsum += v;
+    }
+    for (double& v : w) v /= wsum;
+
+    std::vector<double> out(n, 0.0);
+    for (int i = 0; i < n; ++i) {
+        double acc = 0.0;
+        for (int k = -rad; k <= rad; ++k) {
+            int idx = std::clamp(i + k, 0, n - 1);
+            acc += arr[idx] * w[k + rad];
+        }
+        out[i] = acc;
+    }
+    return out;
+}
+
+double LerpAngle(double a, double b, double t) {
+    double d = b - a;
+    while (d > M_PI) d -= 2.0 * M_PI;
+    while (d < -M_PI) d += 2.0 * M_PI;
+    return a + d * t;
+}
+
+Eigen::Matrix3d YawPitchToRwc(double yaw, double pitch) {
+    const double cp = std::cos(pitch), sp = std::sin(pitch);
+    const double cy = std::cos(yaw), sy = std::sin(yaw);
+    Eigen::Vector3d fwd(cp * cy, cp * sy, sp);
+    Eigen::Vector3d world_up(0.0, 0.0, 1.0);
+    Eigen::Vector3d right = fwd.cross(world_up);
+    if (right.norm() < 1e-5) {
+        right = Eigen::Vector3d(-sy, cy, 0.0);
+    } else {
+        right.normalize();
+    }
+    Eigen::Vector3d down = fwd.cross(right).normalized();
+    Eigen::Matrix3d R_wc;
+    R_wc.col(0) = right;
+    R_wc.col(1) = down;
+    R_wc.col(2) = fwd;
+    return R_wc;
+}
+
+struct SmoothTrajPoint {
+    Eigen::Vector3d pos;
+    double yaw = 0.0;
+    double pitch = 0.0;
+    double dist = 0.0;
+};
+
+std::vector<SmoothTrajPoint> BuildSmoothedTrajectory(const std::vector<Eigen::Vector3d>& raw_pts, int max_points = 2000) {
+    std::vector<SmoothTrajPoint> out;
+    if (raw_pts.size() < 2) return out;
+
+    // 1. Filter near-duplicate stationary points (< 3cm)
+    std::vector<Eigen::Vector3d> clean;
+    clean.reserve(raw_pts.size());
+    clean.push_back(raw_pts.front());
+    for (size_t i = 1; i + 1 < raw_pts.size(); ++i) {
+        if ((raw_pts[i] - clean.back()).norm() >= 0.03) {
+            clean.push_back(raw_pts[i]);
+        }
+    }
+    if ((raw_pts.back() - clean.back()).norm() >= 1e-4) {
+        clean.push_back(raw_pts.back());
+    }
+    if (clean.size() < 2) return out;
+
+    std::vector<double> cum_raw(clean.size(), 0.0);
+    for (size_t i = 1; i < clean.size(); ++i) {
+        cum_raw[i] = cum_raw[i - 1] + (clean[i] - clean[i - 1]).norm();
+    }
+    const double raw_len = cum_raw.back();
+    if (raw_len < 1e-3) return out;
+
+    // 2. Uniform arc-length resampling (0.25m step, capped at max_points)
+    const double ds = std::max(0.25, raw_len / std::max(2, max_points - 1));
+    const int n_uni = std::max(2, std::min(max_points, static_cast<int>(std::ceil(raw_len / ds)) + 1));
+    std::vector<double> ux_raw(n_uni), uy_raw(n_uni), uz_raw(n_uni);
+    size_t seg_idx = 0;
+    for (int i = 0; i < n_uni; ++i) {
+        double s = (raw_len * i) / std::max(1, n_uni - 1);
+        while (seg_idx + 2 < cum_raw.size() && cum_raw[seg_idx + 1] < s) {
+            ++seg_idx;
+        }
+        double denom = std::max(1e-9, cum_raw[seg_idx + 1] - cum_raw[seg_idx]);
+        double alpha = std::clamp((s - cum_raw[seg_idx]) / denom, 0.0, 1.0);
+        Eigen::Vector3d p = (1.0 - alpha) * clean[seg_idx] + alpha * clean[seg_idx + 1];
+        ux_raw[i] = p.x();
+        uy_raw[i] = p.y();
+        uz_raw[i] = p.z();
+    }
+
+    // 3. Gaussian smoothing along arc length (stronger on Z to remove vertical bobbing)
+    const double step_uni = raw_len / std::max(1, n_uni - 1);
+    const double sigma_xy = std::min(2.2, std::max(0.6, raw_len * 0.03));
+    const double sigma_z = std::min(4.5, std::max(1.0, raw_len * 0.05));
+    auto sx = GaussianSmooth1D(ux_raw, sigma_xy, step_uni);
+    auto sy = GaussianSmooth1D(uy_raw, sigma_xy, step_uni);
+    auto sz = GaussianSmooth1D(uz_raw, sigma_z, step_uni);
+
+    std::vector<double> cum(n_uni, 0.0);
+    for (int i = 1; i < n_uni; ++i) {
+        cum[i] = cum[i - 1] + Eigen::Vector3d(sx[i] - sx[i - 1], sy[i] - sy[i - 1], sz[i] - sz[i - 1]).norm();
+    }
+    const double total_len = cum.back();
+    if (total_len < 1e-3) return out;
+
+    // 4. Look-ahead tangent heading + Gaussian smoothing on unit heading vector
+    std::vector<double> hx(n_uni, 1.0), hy(n_uni, 0.0), pitch_raw(n_uni, 0.0);
+    const double look_back = std::min(2.0, std::max(0.5, total_len * 0.04));
+    const double look_ahead = std::min(4.5, std::max(1.0, total_len * 0.08));
+    for (int i = 0; i < n_uni; ++i) {
+        double d0 = std::max(0.0, cum[i] - look_back);
+        double d1 = std::min(total_len, cum[i] + look_ahead);
+        int i0 = static_cast<int>(std::lower_bound(cum.begin(), cum.end(), d0) - cum.begin());
+        int i1 = static_cast<int>(std::upper_bound(cum.begin(), cum.end(), d1) - cum.begin()) - 1;
+        i0 = std::clamp(i0, 0, n_uni - 1);
+        i1 = std::clamp(i1, 0, n_uni - 1);
+        if (i1 <= i0) {
+            i0 = std::max(0, i - 1);
+            i1 = std::min(n_uni - 1, i + 1);
+        }
+        Eigen::Vector3d dv(sx[i1] - sx[i0], sy[i1] - sy[i0], sz[i1] - sz[i0]);
+        double horiz = std::hypot(dv.x(), dv.y());
+        if (horiz > 1e-4) {
+            hx[i] = dv.x() / horiz;
+            hy[i] = dv.y() / horiz;
+            pitch_raw[i] = std::clamp(std::atan2(dv.z(), horiz) * 0.35, -0.25, 0.25);
+        } else if (i > 0) {
+            hx[i] = hx[i - 1];
+            hy[i] = hy[i - 1];
+            pitch_raw[i] = pitch_raw[i - 1];
+        }
+    }
+
+    const double sigma_dir = std::min(3.5, std::max(0.8, total_len * 0.04));
+    const double step_s = total_len / std::max(1, n_uni - 1);
+    auto hx_s = GaussianSmooth1D(hx, sigma_dir, step_s);
+    auto hy_s = GaussianSmooth1D(hy, sigma_dir, step_s);
+    auto pitch_s = GaussianSmooth1D(pitch_raw, sigma_dir * 1.5, step_s);
+
+    out.resize(n_uni);
+    for (int i = 0; i < n_uni; ++i) {
+        out[i].pos = Eigen::Vector3d(sx[i], sy[i], sz[i]);
+        out[i].yaw = std::atan2(hy_s[i], hx_s[i]);
+        out[i].pitch = pitch_s[i];
+        out[i].dist = cum[i];
+    }
+    return out;
+}
+
+void Draw3DTrajectoryOverlay(cv::Mat& img, const std::vector<SmoothTrajPoint>& traj,
+                             const Eigen::Matrix3d& R_wc, const Eigen::Vector3d& t_wc,
+                             double fx, double fy, double cx, double cy, double cur_dist) {
+    const int n = static_cast<int>(traj.size());
+    if (n < 2) return;
+    const int H = img.rows, W = img.cols;
+    const Eigen::Matrix3d R_cw = R_wc.transpose();
+    constexpr double z_near = 0.25;
+    const double total_len = std::max(1e-3, traj.back().dist);
+
+    std::vector<Eigen::Vector3d> p_cam(n);
+    for (int i = 0; i < n; ++i) {
+        p_cam[i] = R_cw * (traj[i].pos - t_wc);
+    }
+
+    auto proj = [&](const Eigen::Vector3d& p) -> cv::Point {
+        return cv::Point(static_cast<int>(std::lround(fx * p.x() / p.z() + cx)),
+                         static_cast<int>(std::lround(fy * p.y() / p.z() + cy)));
+    };
+
+    for (int i = 0; i + 1 < n; ++i) {
+        Eigen::Vector3d p0 = p_cam[i];
+        Eigen::Vector3d p1 = p_cam[i + 1];
+        if (p0.z() < z_near && p1.z() < z_near) continue;
+        if (p0.z() < z_near) {
+            double a = (z_near - p0.z()) / std::max(1e-6, p1.z() - p0.z());
+            p0 = p0 + a * (p1 - p0);
+        } else if (p1.z() < z_near) {
+            double a = (z_near - p1.z()) / std::max(1e-6, p0.z() - p1.z());
+            p1 = p1 + a * (p0 - p1);
+        }
+        cv::Point q0 = proj(p0), q1 = proj(p1);
+        if (std::max(q0.x, q1.x) < -W || std::min(q0.x, q1.x) > 2 * W ||
+            std::max(q0.y, q1.y) < -H || std::min(q0.y, q1.y) > 2 * H) {
+            continue;
+        }
+        double d_mid = 0.5 * (traj[i].dist + traj[i + 1].dist);
+        cv::Scalar col;
+        int thick = 2;
+        if (cur_dist >= 0.0 && d_mid <= cur_dist) {
+            col = cv::Scalar(195, 245, 70);
+            thick = 3;
+        } else {
+            double t = std::clamp(d_mid / total_len, 0.0, 1.0);
+            if (t < 0.5) {
+                double s = t * 2.0;
+                col = cv::Scalar(129 + s * (248 - 129), 185 + s * (189 - 185), 16 + s * (56 - 16));
+            } else {
+                double s = (t - 0.5) * 2.0;
+                col = cv::Scalar(248 + s * (11 - 248), 189 + s * (158 - 189), 56 + s * (245 - 56));
+            }
+        }
+        cv::line(img, q0, q1, cv::Scalar(12, 16, 22), thick + 2, cv::LINE_AA);
+        cv::line(img, q0, q1, col, thick, cv::LINE_AA);
+    }
+
+    const int step = std::max(1, n / 120);
+    for (int i = 0; i < n; i += step) {
+        if (p_cam[i].z() > z_near) {
+            cv::Point q = proj(p_cam[i]);
+            if (q.x >= 0 && q.x < W && q.y >= 0 && q.y < H) {
+                cv::circle(img, q, 3, cv::Scalar(255, 255, 255), -1, cv::LINE_AA);
+            }
+        }
+    }
+
+    auto draw_pin = [&](int idx, const cv::Scalar& col, const char* lbl) {
+        if (p_cam[idx].z() > z_near) {
+            cv::Point q = proj(p_cam[idx]);
+            if (q.x >= 0 && q.x < W && q.y >= 0 && q.y < H) {
+                cv::circle(img, q, 6, cv::Scalar(15, 18, 24), -1, cv::LINE_AA);
+                cv::circle(img, q, 4, col, -1, cv::LINE_AA);
+                cv::putText(img, lbl, cv::Point(q.x + 8, q.y + 4), cv::FONT_HERSHEY_SIMPLEX, 0.42,
+                            cv::Scalar(10, 14, 20), 3, cv::LINE_AA);
+                cv::putText(img, lbl, cv::Point(q.x + 8, q.y + 4), cv::FONT_HERSHEY_SIMPLEX, 0.42, col, 1,
+                            cv::LINE_AA);
+            }
+        }
+    };
+    draw_pin(0, cv::Scalar(129, 230, 60), "START");
+    draw_pin(n - 1, cv::Scalar(70, 90, 250), "END");
+}
+
+void DrawBEVMinimapOverlay(cv::Mat& img, const std::vector<SmoothTrajPoint>& traj,
+                           const Eigen::Vector3d& cam_pos, double cam_yaw, double cur_dist) {
+    const int n = static_cast<int>(traj.size());
+    if (n < 2) return;
+    const int box_sz = std::clamp(std::min(img.cols, img.rows) / 4, 140, 220);
+    const int margin = 14;
+    if (img.cols < box_sz + 2 * margin || img.rows < box_sz + 2 * margin) return;
+
+    const int x0 = img.cols - box_sz - margin;
+    const int y0 = img.rows - box_sz - margin;
+    cv::Rect roi_rect(x0, y0, box_sz, box_sz);
+    cv::Mat roi = img(roi_rect);
+    cv::Mat bg(box_sz, box_sz, CV_8UC3, cv::Scalar(16, 12, 8));
+    cv::addWeighted(bg, 0.80, roi, 0.20, 0.0, roi);
+    cv::rectangle(img, roi_rect, cv::Scalar(70, 60, 50), 1, cv::LINE_AA);
+
+    // Subtle 4x4 grid
+    for (int g = 1; g < 4; ++g) {
+        int gx = x0 + box_sz * g / 4;
+        int gy = y0 + box_sz * g / 4;
+        cv::line(img, cv::Point(gx, y0 + 1), cv::Point(gx, y0 + box_sz - 2), cv::Scalar(34, 30, 26), 1);
+        cv::line(img, cv::Point(x0 + 1, gy), cv::Point(x0 + box_sz - 2, gy), cv::Scalar(34, 30, 26), 1);
+    }
+
+    double min_x = 1e18, max_x = -1e18, min_y = 1e18, max_y = -1e18;
+    for (const auto& p : traj) {
+        min_x = std::min(min_x, p.pos.x());
+        max_x = std::max(max_x, p.pos.x());
+        min_y = std::min(min_y, p.pos.y());
+        max_y = std::max(max_y, p.pos.y());
+    }
+    const double pad = 18.0;
+    const double span_x = std::max(1e-2, max_x - min_x);
+    const double span_y = std::max(1e-2, max_y - min_y);
+    const double scale = std::min((box_sz - 2.0 * pad) / span_x, (box_sz - 2.0 * pad) / span_y);
+    const double ox = x0 + (box_sz - span_x * scale) * 0.5 - min_x * scale;
+    const double oy = y0 + (box_sz - span_y * scale) * 0.5 + max_y * scale;
+
+    auto to_px = [&](double wx, double wy) -> cv::Point {
+        return cv::Point(static_cast<int>(std::lround(ox + wx * scale)),
+                         static_cast<int>(std::lround(oy - wy * scale)));
+    };
+
+    std::vector<cv::Point> poly_all;
+    poly_all.reserve(n);
+    std::vector<cv::Point> poly_done;
+    for (int i = 0; i < n; ++i) {
+        cv::Point pt = to_px(traj[i].pos.x(), traj[i].pos.y());
+        poly_all.push_back(pt);
+        if (traj[i].dist <= cur_dist) poly_done.push_back(pt);
+    }
+    cv::polylines(img, poly_all, false, cv::Scalar(248, 189, 56), 2, cv::LINE_AA);
+    if (poly_done.size() >= 2) {
+        cv::polylines(img, poly_done, false, cv::Scalar(195, 245, 70), 3, cv::LINE_AA);
+    }
+
+    // Start (green) & End (red)
+    cv::circle(img, poly_all.front(), 4, cv::Scalar(94, 197, 34), -1, cv::LINE_AA);
+    cv::circle(img, poly_all.back(), 4, cv::Scalar(68, 68, 239), -1, cv::LINE_AA);
+
+    // Camera frustum cone + dot (yellow)
+    cv::Point cp = to_px(cam_pos.x(), cam_pos.y());
+    const double cone_len = 18.0;
+    const double half_fov = 0.48;
+    cv::Point c1(static_cast<int>(std::lround(cp.x + cone_len * std::cos(-(cam_yaw - half_fov)))),
+                 static_cast<int>(std::lround(cp.y + cone_len * std::sin(-(cam_yaw - half_fov)))));
+    cv::Point c2(static_cast<int>(std::lround(cp.x + cone_len * std::cos(-(cam_yaw + half_fov)))),
+                 static_cast<int>(std::lround(cp.y + cone_len * std::sin(-(cam_yaw + half_fov)))));
+    cv::Mat cone_layer = img(roi_rect).clone();
+    std::vector<cv::Point> tri = {cv::Point(cp.x - x0, cp.y - y0), cv::Point(c1.x - x0, c1.y - y0),
+                                  cv::Point(c2.x - x0, c2.y - y0)};
+    cv::fillConvexPoly(cone_layer, tri, cv::Scalar(21, 204, 250), cv::LINE_AA);
+    cv::addWeighted(cone_layer, 0.35, img(roi_rect), 0.65, 0.0, img(roi_rect));
+
+    cv::circle(img, cp, 5, cv::Scalar(16, 12, 8), -1, cv::LINE_AA);
+    cv::circle(img, cp, 4, cv::Scalar(21, 204, 250), -1, cv::LINE_AA);
+
+    cv::putText(img, "BEV Trajectory", cv::Point(x0 + 7, y0 + 14), cv::FONT_HERSHEY_SIMPLEX, 0.38,
+                cv::Scalar(180, 190, 200), 1, cv::LINE_AA);
+}
+
+}  // namespace
 
 struct GSMapping::Impl {
     explicit Impl(GSMapping::Options opt) : options_(opt) {}
@@ -661,6 +995,172 @@ struct GSMapping::Impl {
         }
         gaussians_->saveMap(save_path);
         LOG(INFO) << "[GS3D-NDT] Saved final NDT-Anchored 3DGS map to " << save_path << "/point_cloud.ply";
+
+        if (params_.save_tour_video) {
+            std::vector<Eigen::Vector3d> kf_pts;
+            kf_pts.reserve(all_keyframes.size());
+            for (const auto& kf : all_keyframes) {
+                if (kf) kf_pts.push_back(kf->GetOptPose().translation());
+            }
+            SaveTourVideo(kf_pts, save_path + "/tour.mp4");
+        }
+    }
+
+    void SaveTourVideo(const std::vector<Eigen::Vector3d>& raw_traj_pts, const std::string& video_path) {
+        if (!gaussians_ || !gaussians_->is_init_ || raw_traj_pts.size() < 2) return;
+        auto traj = BuildSmoothedTrajectory(raw_traj_pts, 2000);
+        if (traj.size() < 2) {
+            LOG(WARNING) << "[GS3D] Trajectory too short for tour video, skipping.";
+            return;
+        }
+
+        const double total_len = traj.back().dist;
+        const int W = std::max(320, (params_.tour_video_width / 2) * 2);
+        const int H = std::max(240, (params_.tour_video_height / 2) * 2);
+        const int fps = std::clamp(params_.tour_video_fps, 10, 60);
+        double speed = std::max(0.5, params_.tour_video_speed);
+        if (params_.tour_video_max_sec > 1.0 && (total_len / speed) > params_.tour_video_max_sec) {
+            speed = total_len / params_.tour_video_max_sec;
+        }
+        const double duration_sec = total_len / speed;
+        const int num_frames = std::max(2, static_cast<int>(std::ceil(duration_sec * fps)) + 1);
+
+        const double fov_rad = std::clamp(params_.tour_video_fov, 25.0, 120.0) * M_PI / 180.0;
+        const double fx = 0.5 * W / std::tan(fov_rad * 0.5);
+        const double fy = fx;
+        const double cx = 0.5 * W;
+        const double cy = 0.5 * H;
+
+        // Open ffmpeg H.264 pipe (fallback to cv::VideoWriter mp4v if ffmpeg unavailable)
+        std::string escaped_path;
+        for (char c : video_path) {
+            if (c == '\'') escaped_path += "'\\''";
+            else escaped_path += c;
+        }
+        std::ostringstream cmd;
+        cmd << "ffmpeg -y -loglevel error -f rawvideo -vcodec rawvideo -pix_fmt bgr24 -s " << W << "x" << H
+            << " -r " << fps << " -i - -c:v libx264 -pix_fmt yuv420p -preset fast -crf 20 -movflags +faststart '"
+            << escaped_path << "'";
+        FILE* ff_pipe = popen(cmd.str().c_str(), "w");
+        cv::VideoWriter cv_writer;
+        bool use_ffmpeg = (ff_pipe != nullptr);
+        if (!use_ffmpeg) {
+            cv_writer.open(video_path, cv::VideoWriter::fourcc('m', 'p', '4', 'v'), fps, cv::Size(W, H));
+            if (!cv_writer.isOpened()) {
+                LOG(WARNING) << "[GS3D] Failed to open video writer for " << video_path;
+                return;
+            }
+        }
+
+        auto t0 = std::chrono::steady_clock::now();
+        torch::NoGradGuard no_grad;
+        torch::Tensor bg = gaussians_->white_background_ ? torch::ones({3}, torch::kFloat32).cuda()
+                                                         : torch::zeros({3}, torch::kFloat32).cuda();
+        auto cam = std::make_shared<Camera>();
+        cam->setIntrinsic(W, H, fx, fy, cx, cy);
+
+        const double dt = 1.0 / fps;
+        const double smooth_lvl = std::clamp(params_.tour_video_smooth, 0.0, 0.95);
+        const double speed_scale = std::max(1.0, speed / 4.0);
+        const double tau_pos = (0.05 + smooth_lvl * smooth_lvl * 1.1) / speed_scale;
+        const double tau_ang = (0.08 + smooth_lvl * smooth_lvl * 1.6) / speed_scale;
+        const double a_pos = (smooth_lvl > 0.01) ? (1.0 - std::exp(-dt / tau_pos)) : 1.0;
+        const double a_ang = (smooth_lvl > 0.01) ? (1.0 - std::exp(-dt / tau_ang)) : 1.0;
+
+        auto sample_traj = [&](double d) -> SmoothTrajPoint {
+            d = std::clamp(d, 0.0, total_len);
+            auto it = std::lower_bound(traj.begin(), traj.end(), d,
+                                       [](const SmoothTrajPoint& p, double val) { return p.dist < val; });
+            if (it == traj.begin()) return traj.front();
+            if (it == traj.end()) return traj.back();
+            const auto& p1 = *it;
+            const auto& p0 = *(it - 1);
+            double seg = p1.dist - p0.dist;
+            double alpha = (seg > 1e-6) ? std::clamp((d - p0.dist) / seg, 0.0, 1.0) : 0.0;
+            SmoothTrajPoint res;
+            res.pos = (1.0 - alpha) * p0.pos + alpha * p1.pos;
+            res.yaw = LerpAngle(p0.yaw, p1.yaw, alpha);
+            res.pitch = (1.0 - alpha) * p0.pitch + alpha * p1.pitch;
+            res.dist = d;
+            return res;
+        };
+
+        Eigen::Vector3d cur_pos = traj.front().pos + Eigen::Vector3d(0.0, 0.0, params_.tour_video_height_offset);
+        double cur_yaw = traj.front().yaw;
+        double cur_pitch = traj.front().pitch - 0.04;
+
+        for (int f = 0; f < num_frames; ++f) {
+            double d = std::min(total_len, static_cast<double>(f) * speed * dt);
+            auto target = sample_traj(d);
+            Eigen::Vector3d target_pos = target.pos + Eigen::Vector3d(0.0, 0.0, params_.tour_video_height_offset);
+            double target_yaw = target.yaw;
+            double target_pitch = std::clamp(target.pitch - 0.04, -1.2, 1.2);
+            if (f == 0) {
+                cur_pos = target_pos;
+                cur_yaw = target_yaw;
+                cur_pitch = target_pitch;
+            } else {
+                cur_pos += (target_pos - cur_pos) * a_pos;
+                cur_yaw = LerpAngle(cur_yaw, target_yaw, a_ang);
+                cur_pitch += (target_pitch - cur_pitch) * a_ang;
+            }
+
+            Eigen::Matrix3d R_wc = YawPitchToRwc(cur_yaw, cur_pitch);
+            cam->setPose(R_wc, cur_pos);
+            auto render_pkg = render(cam, gaussians_, bg, false);
+            auto r_img = std::get<0>(render_pkg).clamp(0, 1);
+
+            torch::Tensor rgb_u8 =
+                r_img.to(torch::kCPU).permute({1, 2, 0}).contiguous().mul(255).clamp(0, 255).to(torch::kU8);
+            cv::Mat rgb_mat(H, W, CV_8UC3, rgb_u8.data_ptr<uint8_t>());
+            cv::Mat bgr_frame;
+            cv::cvtColor(rgb_mat, bgr_frame, cv::COLOR_RGB2BGR);
+
+            if (params_.tour_video_overlay_traj) {
+                Draw3DTrajectoryOverlay(bgr_frame, traj, R_wc, cur_pos, fx, fy, cx, cy, d);
+            }
+            if (params_.tour_video_minimap) {
+                DrawBEVMinimapOverlay(bgr_frame, traj, cur_pos, cur_yaw, d);
+            }
+
+            // Compact semi-transparent top-left HUD
+            {
+                cv::Rect hud_rect(12, 12, 310, 28);
+                if (W > 340 && H > 50) {
+                    cv::Mat roi = bgr_frame(hud_rect);
+                    cv::Mat ov(roi.size(), roi.type(), cv::Scalar(18, 14, 10));
+                    cv::addWeighted(ov, 0.72, roi, 0.28, 0.0, roi);
+                    std::ostringstream oss;
+                    oss << "3DGS Tour | " << std::fixed << std::setprecision(1) << d << " / " << total_len
+                        << " m (" << static_cast<int>(100.0 * d / std::max(1e-3, total_len)) << "%)";
+                    cv::putText(bgr_frame, oss.str(), cv::Point(20, 31), cv::FONT_HERSHEY_SIMPLEX, 0.50,
+                                cv::Scalar(240, 244, 248), 1, cv::LINE_AA);
+                }
+            }
+
+            if (use_ffmpeg) {
+                if (std::fwrite(bgr_frame.data, 1, static_cast<size_t>(W) * H * 3, ff_pipe) !=
+                    static_cast<size_t>(W) * H * 3) {
+                    LOG(WARNING) << "[GS3D] ffmpeg pipe write failed at frame " << f;
+                    break;
+                }
+            } else {
+                cv_writer.write(bgr_frame);
+            }
+        }
+
+        if (use_ffmpeg) {
+            int rc = pclose(ff_pipe);
+            if (rc != 0) {
+                LOG(WARNING) << "[GS3D] ffmpeg exited with code " << rc;
+            }
+        } else {
+            cv_writer.release();
+        }
+        double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        LOG(INFO) << "[GS3D] Saved smoothed tour video (" << num_frames << " frames, " << W << "x" << H << " @ "
+                  << fps << "fps, " << std::fixed << std::setprecision(1) << duration_sec << "s) to " << video_path
+                  << " in " << elapsed << "s";
     }
 
     void SaveMap(const std::string& save_path) {
@@ -685,6 +1185,15 @@ struct GSMapping::Impl {
         }
         gaussians_->saveMap(save_path);
         LOG(INFO) << "[GS3D] Saved 3DGS map to " << save_path << "/point_cloud.ply";
+
+        if (params_.save_tour_video && dataset_ && dataset_->train_cameras_.size() >= 2) {
+            std::vector<Eigen::Vector3d> cam_pts;
+            cam_pts.reserve(dataset_->train_cameras_.size());
+            for (const auto& c : dataset_->train_cameras_) {
+                if (c) cam_pts.push_back(-c->R_cw_.transpose() * c->t_cw_);
+            }
+            SaveTourVideo(cam_pts, save_path + "/tour.mp4");
+        }
     }
 
     void Quit() {

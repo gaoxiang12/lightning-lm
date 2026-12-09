@@ -17,7 +17,9 @@ import glob
 import json
 import math
 import os
+import shutil
 import struct
+import subprocess
 import time
 from pathlib import Path
 
@@ -117,6 +119,472 @@ def load_pcd_xyz(pcd_path: Path, max_points: int = 120000, lzf_fn=None) -> np.nd
         return np.zeros((0, 3), dtype=np.float32)
 
 
+def load_trajectory(scene_dir: Path, max_points: int = 2000) -> dict:
+    """
+    Load mapping trajectory from traj_opt.txt (fallback: traj_lio.txt / gs3d/traj_opt.txt).
+    Supports TUM format (ts x y z qx qy qz qw) or plain XYZ lines.
+    Returns dict with xyz [N,3], cum_dist [N], yaw [N], pitch [N], source, length, points_list.
+    """
+    candidates = [
+        scene_dir / "traj_opt.txt",
+        scene_dir / "traj_lio.txt",
+        scene_dir / "gs3d" / "traj_opt.txt",
+        scene_dir / "gs3d" / "traj_lio.txt",
+    ]
+    traj_path = next((p for p in candidates if p.exists()), None)
+    empty = {
+        "source": None,
+        "count": 0,
+        "length": 0.0,
+        "xyz": np.zeros((0, 3), dtype=np.float32),
+        "cum_dist": np.zeros((0,), dtype=np.float32),
+        "points": [],
+    }
+    if traj_path is None:
+        return empty
+
+    pts = []
+    try:
+        with open(traj_path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                parts = s.split()
+                if len(parts) >= 8:
+                    # TUM: ts x y z qx qy qz qw
+                    x, y, z = float(parts[1]), float(parts[2]), float(parts[3])
+                elif len(parts) >= 4:
+                    # ts x y z
+                    x, y, z = float(parts[1]), float(parts[2]), float(parts[3])
+                elif len(parts) == 3:
+                    x, y, z = float(parts[0]), float(parts[1]), float(parts[2])
+                else:
+                    continue
+                if math.isfinite(x) and math.isfinite(y) and math.isfinite(z):
+                    pts.append((x, y, z))
+    except Exception as e:
+        print(f"[Viewer] Failed to read trajectory {traj_path}: {e}")
+        return empty
+
+    if len(pts) < 2:
+        return empty
+
+    xyz_raw = np.asarray(pts, dtype=np.float64)
+    # Remove near-duplicate stationary points (< 3cm step) except first/last
+    keep = [0]
+    for i in range(1, len(xyz_raw) - 1):
+        if np.linalg.norm(xyz_raw[i] - xyz_raw[keep[-1]]) >= 0.03:
+            keep.append(i)
+    if keep[-1] != len(xyz_raw) - 1:
+        keep.append(len(xyz_raw) - 1)
+    xyz_clean = xyz_raw[keep]
+
+    seg_raw = np.linalg.norm(np.diff(xyz_clean, axis=0), axis=1)
+    cum_raw = np.concatenate([[0.0], np.cumsum(seg_raw)])
+    raw_len = float(cum_raw[-1])
+    if raw_len < 1e-3:
+        return empty
+
+    # 1. Uniform arc-length resampling (0.25m step, capped at max_points) so slow/paused segments don't bias smoothing
+    ds = max(0.25, raw_len / max(2, max_points - 1))
+    n_uni = max(2, min(max_points, int(math.ceil(raw_len / ds)) + 1))
+    s_uni = np.linspace(0.0, raw_len, n_uni)
+    xyz_uni = np.column_stack([
+        np.interp(s_uni, cum_raw, xyz_clean[:, c]) for c in range(3)
+    ])
+
+    # 2. Gaussian smoothing along arc length (stronger on Z to eliminate gait/handheld vertical bobbing)
+    def gaussian_smooth_1d(arr: np.ndarray, sigma_m: float, step_m: float) -> np.ndarray:
+        sigma_idx = sigma_m / max(1e-4, step_m)
+        if sigma_idx < 0.35 or len(arr) < 5:
+            return arr.copy()
+        rad = min(len(arr) - 1, max(1, int(math.ceil(3.0 * sigma_idx))))
+        k = np.arange(-rad, rad + 1, dtype=np.float64)
+        w = np.exp(-0.5 * (k / sigma_idx) ** 2)
+        w /= w.sum()
+        # Edge-padded reflection keeps start/end anchored cleanly without pulling endpoints inward
+        padded = np.pad(arr, rad, mode="edge")
+        return np.convolve(padded, w, mode="valid")
+
+    step_uni = raw_len / max(1, n_uni - 1)
+    sigma_xy = min(2.2, max(0.6, raw_len * 0.03))
+    sigma_z = min(4.5, max(1.0, raw_len * 0.05))
+    xyz = np.column_stack([
+        gaussian_smooth_1d(xyz_uni[:, 0], sigma_xy, step_uni),
+        gaussian_smooth_1d(xyz_uni[:, 1], sigma_xy, step_uni),
+        gaussian_smooth_1d(xyz_uni[:, 2], sigma_z, step_uni),
+    ])
+
+    seg = np.linalg.norm(np.diff(xyz, axis=0), axis=1)
+    cum_dist = np.concatenate([[0.0], np.cumsum(seg)])
+    total_len = float(cum_dist[-1])
+
+    # 3. Look-ahead tangent heading + Gaussian smoothing on unit heading vector (avoids +/-pi wrap artifacts)
+    n = len(xyz)
+    ux = np.zeros(n, dtype=np.float64)
+    uy = np.zeros(n, dtype=np.float64)
+    pitches_raw = np.zeros(n, dtype=np.float64)
+    look_back = min(2.0, max(0.5, total_len * 0.04))
+    look_ahead = min(4.5, max(1.0, total_len * 0.08))
+    for i in range(n):
+        d0 = max(0.0, cum_dist[i] - look_back)
+        d1 = min(total_len, cum_dist[i] + look_ahead)
+        i0 = max(0, min(n - 1, int(np.searchsorted(cum_dist, d0, side="left"))))
+        i1 = max(0, min(n - 1, int(np.searchsorted(cum_dist, d1, side="right")) - 1))
+        if i1 <= i0:
+            i0 = max(0, i - 1)
+            i1 = min(n - 1, i + 1)
+        dv = xyz[i1] - xyz[i0]
+        horiz = math.hypot(dv[0], dv[1])
+        if horiz > 1e-4:
+            ux[i] = dv[0] / horiz
+            uy[i] = dv[1] / horiz
+            pitches_raw[i] = max(-0.25, min(0.25, math.atan2(dv[2], horiz) * 0.35))
+        elif i > 0:
+            ux[i], uy[i], pitches_raw[i] = ux[i - 1], uy[i - 1], pitches_raw[i - 1]
+        else:
+            ux[i], uy[i] = 1.0, 0.0
+
+    sigma_dir = min(3.5, max(0.8, total_len * 0.04))
+    step_smooth = total_len / max(1, n - 1)
+    ux_s = gaussian_smooth_1d(ux, sigma_dir, step_smooth)
+    uy_s = gaussian_smooth_1d(uy, sigma_dir, step_smooth)
+    pitches = gaussian_smooth_1d(pitches_raw, sigma_dir * 1.5, step_smooth)
+    yaws = np.arctan2(uy_s, ux_s)
+
+    points_list = [
+        [
+            round(float(xyz[i, 0]), 4),
+            round(float(xyz[i, 1]), 4),
+            round(float(xyz[i, 2]), 4),
+            round(float(yaws[i]), 4),
+            round(float(pitches[i]), 4),
+            round(float(cum_dist[i]), 3),
+        ]
+        for i in range(n)
+    ]
+
+    return {
+        "source": traj_path.name,
+        "count": n,
+        "raw_count": len(pts),
+        "length": round(total_len, 2),
+        "xyz": np.ascontiguousarray(xyz, dtype=np.float32),
+        "cum_dist": np.ascontiguousarray(cum_dist, dtype=np.float32),
+        "points": points_list,
+    }
+
+
+def _draw_3d_polyline(img: np.ndarray, pts_world: np.ndarray, cum_dist: np.ndarray,
+                      R_wc: np.ndarray, t_wc: np.ndarray,
+                      fx: float, fy: float, cx: float, cy: float,
+                      cur_dist: float = -1.0, cur_pos: np.ndarray = None):
+    """Project and draw a 3D trajectory polyline with exact near-plane clipping."""
+    n = len(pts_world)
+    if n < 2:
+        return
+    H, W = img.shape[:2]
+    R_cw = R_wc.T
+    p_cam = (pts_world - t_wc[None, :]) @ R_cw.T  # [N, 3], +Z forward
+    z_near = 0.25
+    total_len = max(1e-3, float(cum_dist[-1]))
+
+    def project(p):
+        u = int(round(fx * p[0] / p[2] + cx))
+        v = int(round(fy * p[1] / p[2] + cy))
+        return u, v
+
+    # Draw trajectory segments with near-plane clipping
+    for i in range(n - 1):
+        p0 = p_cam[i]
+        p1 = p_cam[i + 1]
+        z0, z1 = float(p0[2]), float(p1[2])
+        if z0 < z_near and z1 < z_near:
+            continue
+        if z0 < z_near:
+            alpha = (z_near - z0) / max(1e-6, z1 - z0)
+            p0 = p0 + alpha * (p1 - p0)
+        elif z1 < z_near:
+            alpha = (z_near - z1) / max(1e-6, z0 - z1)
+            p1 = p1 + alpha * (p0 - p1)
+        u0, v0 = project(p0)
+        u1, v1 = project(p1)
+        # Skip segments far outside viewport to prevent OpenCV overflow
+        if (max(u0, u1) < -W or min(u0, u1) > 2 * W or
+                max(v0, v1) < -H or min(v0, v1) > 2 * H):
+            continue
+
+        d_mid = 0.5 * (float(cum_dist[i]) + float(cum_dist[i + 1]))
+        if cur_dist >= 0.0 and d_mid <= cur_dist:
+            # Traveled segment: bright cyan-green (BGR)
+            color = (195, 245, 70)
+            thick = 3
+        else:
+            # Gradient from emerald -> sky blue -> warm amber along mapping progress (BGR)
+            t = max(0.0, min(1.0, d_mid / total_len))
+            if t < 0.5:
+                s = t * 2.0
+                b = int(129 + s * (248 - 129))
+                g = int(185 + s * (189 - 185))
+                r = int(16 + s * (56 - 16))
+            else:
+                s = (t - 0.5) * 2.0
+                b = int(248 + s * (11 - 248))
+                g = int(189 + s * (158 - 189))
+                r = int(56 + s * (245 - 56))
+            color = (b, g, r)
+            thick = 2
+
+        cv2.line(img, (u0, v0), (u1, v1), (12, 16, 22), thick + 2, cv2.LINE_AA)
+        cv2.line(img, (u0, v0), (u1, v1), color, thick, cv2.LINE_AA)
+
+    # Keyframe tick dots (spaced cleanly so dense paths don't clutter)
+    step = max(1, n // 120)
+    for i in range(0, n, step):
+        p = p_cam[i]
+        if p[2] > z_near:
+            u, v = project(p)
+            if 0 <= u < W and 0 <= v < H:
+                cv2.circle(img, (u, v), 3, (255, 255, 255), -1, cv2.LINE_AA)
+
+    # Start (green) & End (red) markers
+    for idx, col, lbl in ((0, (129, 230, 60), "START"), (n - 1, (70, 90, 250), "END")):
+        p = p_cam[idx]
+        if p[2] > z_near:
+            u, v = project(p)
+            if 0 <= u < W and 0 <= v < H:
+                cv2.circle(img, (u, v), 6, (15, 18, 24), -1, cv2.LINE_AA)
+                cv2.circle(img, (u, v), 4, col, -1, cv2.LINE_AA)
+                cv2.putText(img, lbl, (u + 8, v + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (10, 14, 20), 3, cv2.LINE_AA)
+                cv2.putText(img, lbl, (u + 8, v + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.42, col, 1, cv2.LINE_AA)
+
+    # Highlight active tour marker when viewing from afar (e.g., bird's-eye view)
+    if cur_pos is not None:
+        pc = (cur_pos.astype(np.float32) - t_wc) @ R_cw.T
+        if pc[2] > 0.6:
+            u, v = project(pc)
+            if 0 <= u < W and 0 <= v < H:
+                cv2.circle(img, (u, v), 8, (0, 220, 255), 2, cv2.LINE_AA)
+                cv2.circle(img, (u, v), 4, (255, 255, 255), -1, cv2.LINE_AA)
+
+
+def _draw_bev_minimap(img: np.ndarray, pts_world: np.ndarray, cum_dist: np.ndarray,
+                      cam_pos: np.ndarray, cam_yaw: float, cur_dist: float):
+    """Draw a semi-transparent bottom-right 2D BEV trajectory minimap onto a BGR frame."""
+    n = len(pts_world)
+    if n < 2:
+        return
+    H, W = img.shape[:2]
+    box_sz = max(140, min(220, min(W, H) // 4))
+    margin = 14
+    if W < box_sz + 2 * margin or H < box_sz + 2 * margin:
+        return
+
+    x0 = W - box_sz - margin
+    y0 = H - box_sz - margin
+    roi = img[y0:y0 + box_sz, x0:x0 + box_sz]
+    bg = np.full_like(roi, (16, 12, 8), dtype=np.uint8)
+    cv2.addWeighted(bg, 0.80, roi, 0.20, 0.0, roi)
+    cv2.rectangle(img, (x0, y0), (x0 + box_sz - 1, y0 + box_sz - 1), (70, 60, 50), 1, cv2.LINE_AA)
+
+    for g in range(1, 4):
+        gx = x0 + box_sz * g // 4
+        gy = y0 + box_sz * g // 4
+        cv2.line(img, (gx, y0 + 1), (gx, y0 + box_sz - 2), (34, 30, 26), 1)
+        cv2.line(img, (x0 + 1, gy), (x0 + box_sz - 2, gy), (34, 30, 26), 1)
+
+    xs = pts_world[:, 0].astype(np.float64)
+    ys = pts_world[:, 1].astype(np.float64)
+    min_x, max_x = float(xs.min()), float(xs.max())
+    min_y, max_y = float(ys.min()), float(ys.max())
+    pad = 18.0
+    span_x = max(1e-2, max_x - min_x)
+    span_y = max(1e-2, max_y - min_y)
+    scale = min((box_sz - 2.0 * pad) / span_x, (box_sz - 2.0 * pad) / span_y)
+    ox = x0 + (box_sz - span_x * scale) * 0.5 - min_x * scale
+    oy = y0 + (box_sz - span_y * scale) * 0.5 + max_y * scale
+
+    px_all = np.stack([
+        np.rint(ox + xs * scale).astype(np.int32),
+        np.rint(oy - ys * scale).astype(np.int32),
+    ], axis=1)
+    cv2.polylines(img, [px_all], False, (248, 189, 56), 2, cv2.LINE_AA)
+
+    done_mask = cum_dist <= cur_dist
+    if int(done_mask.sum()) >= 2:
+        cv2.polylines(img, [px_all[done_mask]], False, (195, 245, 70), 3, cv2.LINE_AA)
+
+    cv2.circle(img, tuple(px_all[0]), 4, (94, 197, 34), -1, cv2.LINE_AA)
+    cv2.circle(img, tuple(px_all[-1]), 4, (68, 68, 239), -1, cv2.LINE_AA)
+
+    cpx = int(round(ox + float(cam_pos[0]) * scale))
+    cpy = int(round(oy - float(cam_pos[1]) * scale))
+    cone_len = 18.0
+    half_fov = 0.48
+    c1 = (int(round(cpx + cone_len * math.cos(-(cam_yaw - half_fov)))),
+          int(round(cpy + cone_len * math.sin(-(cam_yaw - half_fov)))))
+    c2 = (int(round(cpx + cone_len * math.cos(-(cam_yaw + half_fov)))),
+          int(round(cpy + cone_len * math.sin(-(cam_yaw + half_fov)))))
+    cone_layer = roi.copy()
+    tri = np.array([[cpx - x0, cpy - y0], [c1[0] - x0, c1[1] - y0], [c2[0] - x0, c2[1] - y0]], dtype=np.int32)
+    cv2.fillConvexPoly(cone_layer, tri, (21, 204, 250), cv2.LINE_AA)
+    cv2.addWeighted(cone_layer, 0.35, roi, 0.65, 0.0, roi)
+
+    cv2.circle(img, (cpx, cpy), 5, (16, 12, 8), -1, cv2.LINE_AA)
+    cv2.circle(img, (cpx, cpy), 4, (21, 204, 250), -1, cv2.LINE_AA)
+    cv2.putText(img, "BEV Trajectory", (x0 + 7, y0 + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.38,
+                (180, 190, 200), 1, cv2.LINE_AA)
+
+
+def _lerp_angle(a: float, b: float, t: float) -> float:
+    d = b - a
+    while d > math.pi:
+        d -= 2.0 * math.pi
+    while d < -math.pi:
+        d += 2.0 * math.pi
+    return a + d * t
+
+
+def export_tour_video(engine: "GS3DRenderEngine", out_path: Path,
+                      width: int = 960, height: int = 720, fps: int = 30,
+                      fov: float = 65.0, speed: float = 6.0, max_sec: float = 45.0,
+                      height_offset: float = 0.5, smooth: float = 0.60,
+                      overlay_traj: bool = True, show_minimap: bool = True,
+                      overlay_lidar: bool = False, mode: int = 0,
+                      max_depth: float = 35.0, scale: float = 1.0) -> dict:
+    """Render and save a smoothed trajectory tour MP4 video with optional 3D polyline and BEV minimap."""
+    traj_meta = engine.scene_meta.get("traj", {})
+    pts = traj_meta.get("points", [])
+    if len(pts) < 2:
+        raise RuntimeError("Current scene has no valid mapping trajectory (traj_opt.txt / traj_lio.txt)")
+
+    pts_arr = np.asarray(pts, dtype=np.float64)  # [N, 6]: x, y, z, yaw, pitch, dist
+    dists = pts_arr[:, 5]
+    total_len = float(dists[-1])
+    if total_len < 1e-3:
+        raise RuntimeError("Mapping trajectory length is too short to export video")
+
+    W = max(320, (int(width) // 2) * 2)
+    H = max(240, (int(height) // 2) * 2)
+    fps = max(10, min(60, int(fps)))
+    speed = max(0.5, float(speed))
+    if max_sec > 1.0 and (total_len / speed) > max_sec:
+        speed = total_len / max_sec
+    duration_sec = total_len / speed
+    num_frames = max(2, int(math.ceil(duration_sec * fps)) + 1)
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    proc = None
+    cv_writer = None
+    codec_used = "h264"
+    if ffmpeg_bin:
+        cmd = [
+            ffmpeg_bin, "-y", "-loglevel", "error",
+            "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgr24",
+            "-s", f"{W}x{H}", "-r", str(fps), "-i", "-",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "20",
+            "-movflags", "+faststart", str(out_path),
+        ]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    else:
+        codec_used = "mp4v"
+        cv_writer = cv2.VideoWriter(str(out_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (W, H))
+        if not cv_writer.isOpened():
+            raise RuntimeError(f"Failed to open cv2.VideoWriter for {out_path}")
+
+    t0 = time.perf_counter()
+    dt = 1.0 / fps
+    smooth_lvl = max(0.0, min(0.95, float(smooth)))
+    speed_scale = max(1.0, speed / 4.0)
+    tau_pos = (0.05 + smooth_lvl * smooth_lvl * 1.1) / speed_scale
+    tau_ang = (0.08 + smooth_lvl * smooth_lvl * 1.6) / speed_scale
+    a_pos = (1.0 - math.exp(-dt / tau_pos)) if smooth_lvl > 0.01 else 1.0
+    a_ang = (1.0 - math.exp(-dt / tau_ang)) if smooth_lvl > 0.01 else 1.0
+
+    def sample_traj(d: float):
+        d = max(0.0, min(total_len, d))
+        idx = int(np.searchsorted(dists, d, side="right")) - 1
+        idx = max(0, min(len(pts_arr) - 2, idx))
+        p0, p1 = pts_arr[idx], pts_arr[idx + 1]
+        seg = p1[5] - p0[5]
+        alpha = max(0.0, min(1.0, (d - p0[5]) / seg)) if seg > 1e-6 else 0.0
+        pos = p0[:3] * (1.0 - alpha) + p1[:3] * alpha
+        yaw = _lerp_angle(float(p0[3]), float(p1[3]), alpha)
+        pitch = float(p0[4]) * (1.0 - alpha) + float(p1[4]) * alpha
+        return pos, yaw, pitch
+
+    cur_pos = None
+    cur_yaw = 0.0
+    cur_pitch = 0.0
+    try:
+        for f in range(num_frames):
+            d = min(total_len, f * speed * dt)
+            t_pos, t_yaw, t_pitch = sample_traj(d)
+            target_pos = np.array([t_pos[0], t_pos[1], t_pos[2] + height_offset], dtype=np.float64)
+            target_pitch = max(-1.2, min(1.2, t_pitch - 0.04))
+            if f == 0:
+                cur_pos = target_pos.copy()
+                cur_yaw = t_yaw
+                cur_pitch = target_pitch
+            else:
+                cur_pos += (target_pos - cur_pos) * a_pos
+                cur_yaw = _lerp_angle(cur_yaw, t_yaw, a_ang)
+                cur_pitch += (target_pitch - cur_pitch) * a_ang
+
+            R_wc = yaw_pitch_to_Rwc(cur_yaw, cur_pitch)
+            bgr, _ = engine.render_bgr(
+                R_wc, cur_pos.astype(np.float32), W, H,
+                fov_deg=fov, scaling_mod=scale, mode=mode, max_depth=max_depth,
+                overlay_lidar=overlay_lidar, overlay_traj=overlay_traj,
+                traj_cur_dist=d,
+            )
+            if show_minimap:
+                _draw_bev_minimap(bgr, engine.traj_xyz, engine.traj_cum_dist, cur_pos, cur_yaw, d)
+
+            # Compact semi-transparent top-left HUD
+            if W > 340 and H > 50:
+                roi = bgr[12:40, 12:322]
+                ov = np.full_like(roi, (18, 14, 10), dtype=np.uint8)
+                cv2.addWeighted(ov, 0.72, roi, 0.28, 0.0, roi)
+                pct = int(100.0 * d / max(1e-3, total_len))
+                txt = f"3DGS Tour | {d:.1f} / {total_len:.1f} m ({pct}%)"
+                cv2.putText(bgr, txt, (20, 31), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (240, 244, 248), 1, cv2.LINE_AA)
+
+            if proc is not None:
+                proc.stdin.write(bgr.tobytes())
+            else:
+                cv_writer.write(bgr)
+    finally:
+        if proc is not None:
+            proc.stdin.close()
+            rc = proc.wait()
+            if rc != 0:
+                raise RuntimeError(f"ffmpeg exited with code {rc}")
+        if cv_writer is not None:
+            cv_writer.release()
+
+    elapsed = time.perf_counter() - t0
+    size_mb = round(out_path.stat().st_size / (1024 * 1024), 2) if out_path.exists() else 0.0
+    print(f"[Viewer] Exported tour video: {out_path} ({num_frames} frames, {W}x{H} @ {fps}fps, "
+          f"{duration_sec:.1f}s, {size_mb} MB, codec={codec_used}) in {elapsed:.1f}s")
+    return {
+        "path": str(out_path),
+        "width": W,
+        "height": H,
+        "fps": fps,
+        "frames": num_frames,
+        "duration_sec": round(duration_sec, 2),
+        "speed": round(speed, 2),
+        "size_mb": size_mb,
+        "codec": codec_used,
+        "elapsed_sec": round(elapsed, 2),
+    }
+
+
 class GS3DRenderEngine:
     """Thin ctypes wrapper around liblightning.gs3d.so viewer C API."""
 
@@ -177,10 +645,12 @@ class GS3DRenderEngine:
         self.scene_meta = {}
         self.lidar_xyz = np.zeros((0, 3), dtype=np.float32)
         self.lidar_colors = np.zeros((0, 3), dtype=np.uint8)
+        self.traj_xyz = np.zeros((0, 3), dtype=np.float32)
+        self.traj_cum_dist = np.zeros((0,), dtype=np.float32)
         self.buf_shape = (0, 0)
         self.bgr_buf = None
 
-    def load_scene(self, name: str, ply_path: Path, pcd_path: Path = None):
+    def load_scene(self, name: str, ply_path: Path, pcd_path: Path = None, scene_dir: Path = None):
         t0 = time.perf_counter()
         bmin = (ctypes.c_float * 3)()
         bmax = (ctypes.c_float * 3)()
@@ -219,14 +689,31 @@ class GS3DRenderEngine:
             self.lidar_colors = np.zeros((0, 3), dtype=np.uint8)
 
         self.scene_meta["lidar_pts"] = int(len(self.lidar_xyz))
+
+        s_dir = scene_dir if scene_dir is not None else ply_path.parent.parent
+        traj_info = load_trajectory(s_dir)
+        self.traj_xyz = traj_info["xyz"]
+        self.traj_cum_dist = traj_info["cum_dist"]
+        self.scene_meta["traj"] = {
+            "source": traj_info["source"],
+            "count": traj_info["count"],
+            "raw_count": traj_info.get("raw_count", traj_info["count"]),
+            "length": traj_info["length"],
+            "points": traj_info["points"],
+        }
+
         print(f"[Viewer] Loaded '{name}': {npts.value:,} Gaussians ({self.scene_meta['ply_mb']} MB) + "
-              f"{len(self.lidar_xyz):,} LiDAR pts in {self.scene_meta['load_ms']} ms")
+              f"{len(self.lidar_xyz):,} LiDAR pts + {traj_info['count']} traj pts ({traj_info['length']} m) "
+              f"in {self.scene_meta['load_ms']} ms")
         return self.scene_meta
 
     def render_bgr(self, R_wc: np.ndarray, t_wc: np.ndarray, W: int, H: int,
                    fov_deg: float = 60.0, scaling_mod: float = 1.0,
                    mode: int = 0, max_depth: float = 40.0,
-                   overlay_lidar: bool = False) -> tuple[np.ndarray, float]:
+                   overlay_lidar: bool = False,
+                   overlay_traj: bool = False,
+                   traj_cur_dist: float = -1.0,
+                   traj_cur_pos: np.ndarray = None) -> tuple[np.ndarray, float]:
         t0 = time.perf_counter()
         if self.buf_shape != (H, W) or self.bgr_buf is None:
             self.bgr_buf = np.empty((H, W, 3), dtype=np.uint8)
@@ -268,6 +755,13 @@ class GS3DRenderEngine:
                 # Alpha-blend 1px LiDAR dots so alignment with 3DGS edges is unmistakable
                 img[v, u] = (img[v, u].astype(np.uint16) * 3 + col.astype(np.uint16) * 7) // 10
 
+        if overlay_traj and len(self.traj_xyz) >= 2:
+            _draw_3d_polyline(
+                img, self.traj_xyz, self.traj_cum_dist,
+                R_f, t_f, fx, fy, cx, cy,
+                cur_dist=traj_cur_dist, cur_pos=traj_cur_pos,
+            )
+
         render_ms = (time.perf_counter() - t0) * 1000.0
         return img, render_ms
 
@@ -306,6 +800,7 @@ def discover_scenes(data_dir: Path) -> dict[str, dict]:
         s2_vis = sorted([p.name for p in (gs_dir / "stage2_vis").glob("*.jpg")]) if (gs_dir / "stage2_vis").exists() else []
         s1_vis = sorted([p.name for p in (gs_dir / "stage1_vis").glob("*.jpg")]) if (gs_dir / "stage1_vis").exists() else []
         renders = sorted([p.name for p in (gs_dir / "render").glob("*.jpg")]) if (gs_dir / "render").exists() else []
+        tour_mp4 = gs_dir / "tour.mp4"
         scenes[name] = {
             "name": name,
             "scene_dir": scene_dir,
@@ -316,6 +811,8 @@ def discover_scenes(data_dir: Path) -> dict[str, dict]:
             "stage2_vis": s2_vis,
             "stage1_vis": s1_vis,
             "renders": renders,
+            "has_tour_video": tour_mp4.exists(),
+            "tour_video_mb": round(tour_mp4.stat().st_size / (1024 * 1024), 2) if tour_mp4.exists() else 0.0,
         }
     return scenes
 
@@ -383,6 +880,27 @@ HTML_PAGE = r"""<!DOCTYPE html>
     background: rgba(10,14,20,0.72); padding: 6px 10px; border-radius: 6px;
     font-size: 11px; color: var(--muted);
   }
+  #minimap-box {
+    position: absolute; bottom: 12px; right: 12px;
+    background: rgba(12,16,24,0.82); border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 10px; padding: 6px; backdrop-filter: blur(6px);
+    display: flex; flex-direction: column; gap: 4px; box-shadow: 0 4px 18px rgba(0,0,0,0.45);
+  }
+  #minimap-header {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11px; color: var(--muted); padding: 0 2px;
+  }
+  #minimap-canvas {
+    width: 196px; height: 196px; border-radius: 6px; background: #070a10;
+    cursor: crosshair; display: block;
+  }
+  #minimap-box.collapsed #minimap-canvas { display: none; }
+  .ctrl-btn.active-tour { background: var(--accent2); border-color: var(--accent2); color: #052e16; font-weight: 600; }
+  .mini-btn {
+    background: transparent; border: 1px solid var(--border); color: var(--muted);
+    border-radius: 4px; font-size: 10px; padding: 1px 5px; cursor: pointer;
+  }
+  .mini-btn:hover { color: var(--text); border-color: var(--accent); }
 
   #sidebar {
     width: 280px; background: var(--panel); border-left: 1px solid var(--border);
@@ -424,7 +942,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div id="viewport-wrap">
       <canvas id="view-canvas"></canvas>
       <div id="hud">Connecting to GPU renderer...</div>
-      <div id="help-hint">左键拖拽: 旋转视角 | 右键拖拽: 平移 | 滚轮: 前进/后退 | WASD+QE: 自由飞行 (Shift 3×加速)</div>
+      <div id="help-hint">左键拖拽: 旋转/环顾 | 右键拖拽: 平移 | 滚轮: 进退 | WASD+QE: 自由飞行 | T: 沿轨迹漫游/暂停</div>
+      <div id="minimap-box" style="display:none;">
+        <div id="minimap-header">
+          <span id="minimap-title">建图轨迹鸟瞰 (点击跳转)</span>
+          <button class="mini-btn" id="btn-toggle-minimap">收起</button>
+        </div>
+        <canvas id="minimap-canvas" width="196" height="196"></canvas>
+      </div>
     </div>
     <div id="sidebar">
       <div class="group">
@@ -436,6 +961,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <option value="2">分屏 RGB | 深度</option>
             <option value="1">Metric 深度 (Turbo)</option>
           </select>
+        </div>
+        <div class="row">
+          <label><input type="checkbox" id="overlay-traj" checked /> 显示建图轨迹 (3D 叠加)</label>
         </div>
         <div class="row">
           <label><input type="checkbox" id="overlay-lidar" /> 叠加激光点云 (global.pcd)</label>
@@ -471,6 +999,46 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="row">
           <label>飞行速度 <span class="val" id="val-speed">3.0 m/s</span></label>
           <input type="range" id="fly-speed" min="0.5" max="15" step="0.5" value="3.0" />
+        </div>
+      </div>
+
+      <div class="group" id="tour-group">
+        <div class="group-title">沿建图轨迹漫游</div>
+        <div id="tour-unavailable" style="font-size:12px;color:var(--muted);display:none;">当前地图未找到轨迹文件 (traj_opt.txt)</div>
+        <div id="tour-controls" style="display:flex;flex-direction:column;gap:8px;">
+          <div class="btn-grid">
+            <button class="ctrl-btn primary" id="btn-tour-play">▶ 沿轨迹漫游</button>
+            <button class="ctrl-btn" id="btn-tour-reset">回到起点</button>
+          </div>
+          <div>
+            <div class="row" style="margin-bottom:2px;">
+              <label>进度</label>
+              <span class="val" id="val-tour-prog">0.0 / 0.0 m</span>
+            </div>
+            <input type="range" id="tour-progress" min="0" max="1000" value="0" style="width:100%;" />
+          </div>
+          <div class="row">
+            <label>漫游速度 <span class="val" id="val-tour-speed">4.0 m/s</span></label>
+            <input type="range" id="tour-speed" min="0.5" max="20" step="0.5" value="4.0" />
+          </div>
+          <div class="row">
+            <label>高度偏移 <span class="val" id="val-tour-height">+0.4 m</span></label>
+            <input type="range" id="tour-height" min="-0.5" max="3.0" step="0.1" value="0.4" />
+          </div>
+          <div class="row">
+            <label>云台平滑 <span class="val" id="val-tour-smooth">0.60</span></label>
+            <input type="range" id="tour-smooth" min="0.0" max="0.95" step="0.05" value="0.60" />
+          </div>
+          <div class="row">
+            <label><input type="checkbox" id="tour-follow-dir" checked /> 视角跟随轨迹方向</label>
+            <button class="mini-btn" id="btn-tour-recenter" title="将环顾偏角归正到前进方向">归正</button>
+          </div>
+          <div class="row">
+            <label><input type="checkbox" id="tour-loop" checked /> 循环漫游</label>
+            <label><input type="checkbox" id="show-minimap" checked /> 轨迹小地图</label>
+          </div>
+          <button class="ctrl-btn" id="btn-tour-export" style="width:100%;">🎬 导出漫游视频 (MP4)</button>
+          <div id="tour-export-status" style="font-size:11px;color:var(--muted);line-height:1.4;"></div>
         </div>
       </div>
 
@@ -542,6 +1110,265 @@ let fpsHist = [];
 const cam = { pos: [0, 0, 0.6], yaw: 0.0, pitch: 0.0 };
 const keys = {};
 
+// Mapping trajectory & tour state
+const tour = {
+  points: [],      // [[x, y, z, yaw, pitch, dist], ...]
+  length: 0.0,
+  source: null,
+  playing: false,
+  dist: 0.0,
+  curIdx: 0,
+  curPos: null,    // [x, y, z] on trajectory
+  lookYawOff: 0.0, // user mouse-look offset relative to trajectory tangent
+  lookPitchOff: -0.04,
+};
+const minimapBox = document.getElementById('minimap-box');
+const minimapCanvas = document.getElementById('minimap-canvas');
+const minimapCtx = minimapCanvas.getContext('2d');
+let minimapXform = null;
+
+function lerpAngle(a, b, t) {
+  let d = b - a;
+  while (d > Math.PI) d -= 2 * Math.PI;
+  while (d < -Math.PI) d += 2 * Math.PI;
+  return a + d * t;
+}
+
+function sampleTrajectory(dist) {
+  const pts = tour.points;
+  const n = pts.length;
+  if (n === 0) return null;
+  if (n === 1 || tour.length <= 1e-4) {
+    const p = pts[0];
+    return { pos: [p[0], p[1], p[2]], yaw: p[3], pitch: p[4], idx: 0, dist: 0 };
+  }
+  const d = Math.max(0, Math.min(tour.length, dist));
+  let lo = 0, hi = n - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (pts[mid][5] <= d) lo = mid; else hi = mid;
+  }
+  const p0 = pts[lo], p1 = pts[hi];
+  const seg = p1[5] - p0[5];
+  const alpha = seg > 1e-6 ? Math.max(0, Math.min(1, (d - p0[5]) / seg)) : 0;
+  return {
+    pos: [
+      p0[0] + (p1[0] - p0[0]) * alpha,
+      p0[1] + (p1[1] - p0[1]) * alpha,
+      p0[2] + (p1[2] - p0[2]) * alpha,
+    ],
+    yaw: lerpAngle(p0[3], p1[3], alpha),
+    pitch: p0[4] + (p1[4] - p0[4]) * alpha,
+    idx: lo,
+    dist: d,
+  };
+}
+
+function applyTourPose(dist, forceHeading = false, smoothDt = 0.0) {
+  const s = sampleTrajectory(dist);
+  if (!s) return;
+  const hOff = parseFloat(document.getElementById('tour-height').value);
+  tour.dist = s.dist;
+  tour.curIdx = s.idx;
+  tour.curPos = s.pos;
+
+  const targetPos = [s.pos[0], s.pos[1], s.pos[2] + hOff];
+  const smoothLevel = parseFloat(document.getElementById('tour-smooth').value);
+  // smoothDt > 0 during continuous playback -> gimbal exponential damping; smoothDt === 0 -> instant snap (slider/click)
+  if (smoothDt > 0 && smoothLevel > 0.01) {
+    // Map smoothLevel [0..0.95] to time constant tau [0.05s..1.4s]
+    const tauPos = 0.05 + smoothLevel * smoothLevel * 1.1;
+    const tauAng = 0.08 + smoothLevel * smoothLevel * 1.6;
+    const aPos = 1.0 - Math.exp(-smoothDt / tauPos);
+    const aAng = 1.0 - Math.exp(-smoothDt / tauAng);
+    cam.pos[0] += (targetPos[0] - cam.pos[0]) * aPos;
+    cam.pos[1] += (targetPos[1] - cam.pos[1]) * aPos;
+    cam.pos[2] += (targetPos[2] - cam.pos[2]) * aPos;
+    if (forceHeading || document.getElementById('tour-follow-dir').checked) {
+      const targetYaw = s.yaw + tour.lookYawOff;
+      const targetPitch = Math.max(-1.45, Math.min(1.45, s.pitch + tour.lookPitchOff));
+      cam.yaw = lerpAngle(cam.yaw, targetYaw, aAng);
+      cam.pitch += (targetPitch - cam.pitch) * aAng;
+    }
+  } else {
+    cam.pos = targetPos;
+    if (forceHeading || document.getElementById('tour-follow-dir').checked) {
+      cam.yaw = s.yaw + tour.lookYawOff;
+      cam.pitch = Math.max(-1.45, Math.min(1.45, s.pitch + tour.lookPitchOff));
+    }
+  }
+  updateTourUI();
+  drawMinimap();
+  dirty = true;
+}
+
+function setTourPlaying(flag) {
+  if (!tour.points.length) flag = false;
+  tour.playing = flag;
+  const btn = document.getElementById('btn-tour-play');
+  if (tour.playing) {
+    btn.textContent = '⏸ 暂停漫游';
+    btn.classList.add('active-tour');
+    btn.classList.remove('primary');
+    applyTourPose(tour.dist);
+  } else {
+    btn.textContent = '▶ 沿轨迹漫游';
+    btn.classList.remove('active-tour');
+    btn.classList.add('primary');
+  }
+}
+
+function updateTourUI() {
+  const slider = document.getElementById('tour-progress');
+  const lbl = document.getElementById('val-tour-prog');
+  if (!tour.points.length || tour.length <= 1e-4) {
+    slider.value = 0;
+    lbl.textContent = '0.0 / 0.0 m';
+    return;
+  }
+  slider.value = Math.round((tour.dist / tour.length) * 1000);
+  lbl.textContent = `KF #${tour.curIdx} | ${tour.dist.toFixed(1)} / ${tour.length.toFixed(1)} m`;
+}
+
+function updateTourExportStatus() {
+  const box = document.getElementById('tour-export-status');
+  const s = currentMeta ? scenes[currentMeta.name] : null;
+  if (s && s.has_tour_video) {
+    const url = `/media/${encodeURIComponent(s.name)}/tour.mp4?t=${Date.now()}`;
+    box.innerHTML = `已有视频 (${s.tour_video_mb} MB)：<a href="${url}" target="_blank" style="color:#93c5fd;">预览</a> · <a href="${url}" download="${s.name}_tour.mp4" style="color:#46f5c3;">下载 MP4</a>`;
+  } else {
+    box.textContent = '';
+  }
+}
+
+function setupTrajectory(meta) {
+  setTourPlaying(false);
+  const t = meta && meta.traj ? meta.traj : null;
+  tour.points = (t && Array.isArray(t.points)) ? t.points : [];
+  tour.length = t ? (t.length || 0) : 0;
+  tour.source = t ? t.source : null;
+  tour.dist = 0.0;
+  tour.curIdx = 0;
+  tour.curPos = tour.points.length ? [tour.points[0][0], tour.points[0][1], tour.points[0][2]] : null;
+  tour.lookYawOff = 0.0;
+  tour.lookPitchOff = -0.04;
+
+  const hasTraj = tour.points.length >= 2;
+  document.getElementById('tour-controls').style.display = hasTraj ? 'flex' : 'none';
+  document.getElementById('tour-unavailable').style.display = hasTraj ? 'none' : 'block';
+  updateMinimapVisibility();
+  updateTourUI();
+  updateTourExportStatus();
+  drawMinimap();
+}
+
+function updateMinimapVisibility() {
+  const show = tour.points.length >= 2 && document.getElementById('show-minimap').checked;
+  minimapBox.style.display = show ? 'flex' : 'none';
+}
+
+function drawMinimap() {
+  if (tour.points.length < 2 || minimapBox.style.display === 'none' || minimapBox.classList.contains('collapsed')) return;
+  const W = minimapCanvas.width, H = minimapCanvas.height;
+  minimapCtx.clearRect(0, 0, W, H);
+  minimapCtx.fillStyle = '#070a10';
+  minimapCtx.fillRect(0, 0, W, H);
+
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const p of tour.points) {
+    if (p[0] < minX) minX = p[0];
+    if (p[0] > maxX) maxX = p[0];
+    if (p[1] < minY) minY = p[1];
+    if (p[1] > maxY) maxY = p[1];
+  }
+  const pad = 16;
+  const spanX = Math.max(1e-2, maxX - minX);
+  const spanY = Math.max(1e-2, maxY - minY);
+  const scale = Math.min((W - 2 * pad) / spanX, (H - 2 * pad) / spanY);
+  const ox = (W - spanX * scale) * 0.5 - minX * scale;
+  const oy = (H - spanY * scale) * 0.5 + maxY * scale;
+  minimapXform = { scale, ox, oy };
+
+  const toPx = (x, y) => [ox + x * scale, oy - y * scale];
+
+  // Subtle grid
+  minimapCtx.strokeStyle = 'rgba(255,255,255,0.06)';
+  minimapCtx.lineWidth = 1;
+  for (let g = 1; g < 4; g++) {
+    minimapCtx.beginPath();
+    minimapCtx.moveTo(W * g / 4, 0); minimapCtx.lineTo(W * g / 4, H);
+    minimapCtx.moveTo(0, H * g / 4); minimapCtx.lineTo(W, H * g / 4);
+    minimapCtx.stroke();
+  }
+
+  // Full trajectory path
+  minimapCtx.strokeStyle = '#38bdf8';
+  minimapCtx.lineWidth = 2;
+  minimapCtx.beginPath();
+  for (let i = 0; i < tour.points.length; i++) {
+    const [px, py] = toPx(tour.points[i][0], tour.points[i][1]);
+    if (i === 0) minimapCtx.moveTo(px, py); else minimapCtx.lineTo(px, py);
+  }
+  minimapCtx.stroke();
+
+  // Traveled path highlight
+  if (tour.dist > 0.05) {
+    minimapCtx.strokeStyle = '#46f5c3';
+    minimapCtx.lineWidth = 2.6;
+    minimapCtx.beginPath();
+    for (let i = 0; i < tour.points.length; i++) {
+      const p = tour.points[i];
+      const [px, py] = toPx(p[0], p[1]);
+      if (i === 0) minimapCtx.moveTo(px, py); else minimapCtx.lineTo(px, py);
+      if (p[5] >= tour.dist) break;
+    }
+    minimapCtx.stroke();
+  }
+
+  // Start (green) & End (red) dots
+  const [sx, sy] = toPx(tour.points[0][0], tour.points[0][1]);
+  const lastP = tour.points[tour.points.length - 1];
+  const [ex, ey] = toPx(lastP[0], lastP[1]);
+  minimapCtx.fillStyle = '#22c55e';
+  minimapCtx.beginPath(); minimapCtx.arc(sx, sy, 4, 0, 2 * Math.PI); minimapCtx.fill();
+  minimapCtx.fillStyle = '#ef4444';
+  minimapCtx.beginPath(); minimapCtx.arc(ex, ey, 4, 0, 2 * Math.PI); minimapCtx.fill();
+
+  // Active camera frustum cone + dot
+  const [cx, cy] = toPx(cam.pos[0], cam.pos[1]);
+  const coneLen = 16;
+  const halfFov = 0.48;
+  // In BEV canvas: +X is right, +Y is up -> canvas angle = -yaw
+  const a0 = -(cam.yaw - halfFov), a1 = -(cam.yaw + halfFov);
+  minimapCtx.fillStyle = 'rgba(250, 204, 21, 0.28)';
+  minimapCtx.beginPath();
+  minimapCtx.moveTo(cx, cy);
+  minimapCtx.arc(cx, cy, coneLen, Math.min(a0, a1), Math.max(a0, a1));
+  minimapCtx.closePath();
+  minimapCtx.fill();
+
+  minimapCtx.fillStyle = '#facc15';
+  minimapCtx.strokeStyle = '#090d14';
+  minimapCtx.lineWidth = 1.5;
+  minimapCtx.beginPath(); minimapCtx.arc(cx, cy, 4.5, 0, 2 * Math.PI); minimapCtx.fill(); minimapCtx.stroke();
+}
+
+minimapCanvas.addEventListener('click', (e) => {
+  if (!minimapXform || tour.points.length < 2) return;
+  const rect = minimapCanvas.getBoundingClientRect();
+  const mx = (e.clientX - rect.left) * (minimapCanvas.width / rect.width);
+  const my = (e.clientY - rect.top) * (minimapCanvas.height / rect.height);
+  const wx = (mx - minimapXform.ox) / minimapXform.scale;
+  const wy = (minimapXform.oy - my) / minimapXform.scale;
+  let bestIdx = 0, bestD2 = Infinity;
+  for (let i = 0; i < tour.points.length; i++) {
+    const dx = tour.points[i][0] - wx, dy = tour.points[i][1] - wy;
+    const d2 = dx * dx + dy * dy;
+    if (d2 < bestD2) { bestD2 = d2; bestIdx = i; }
+  }
+  applyTourPose(tour.points[bestIdx][5], true);
+});
+
 function fwdVec() {
   const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
   return [cp * Math.cos(cam.yaw), cp * Math.sin(cam.yaw), sp];
@@ -554,9 +1381,16 @@ function rightVec() {
 }
 function setPreset(kind) {
   if (!currentMeta) return;
+  setTourPlaying(false);
   const mn = currentMeta.bbox_min, mx = currentMeta.bbox_max, c = currentMeta.centroid;
   const span = Math.hypot(mx[0] - mn[0], mx[1] - mn[1]) || 10;
   if (kind === 'origin') {
+    if (tour.points.length >= 2) {
+      tour.lookYawOff = 0.0;
+      tour.lookPitchOff = -0.04;
+      applyTourPose(0.0, true);
+      return;
+    }
     cam.pos = [0, 0, 0.5];
     cam.yaw = Math.atan2(c[1], c[0]);
     cam.pitch = -0.05;
@@ -569,6 +1403,7 @@ function setPreset(kind) {
     cam.yaw = 0.0;
     cam.pitch = -0.05;
   }
+  drawMinimap();
   dirty = true;
 }
 
@@ -585,29 +1420,41 @@ window.addEventListener('mousemove', e => {
   const dx = e.clientX - lastX, dy = e.clientY - lastY;
   lastX = e.clientX; lastY = e.clientY;
   if (dragMode === 1) {
+    if (tour.playing && document.getElementById('tour-follow-dir').checked) {
+      tour.lookYawOff -= dx * 0.0045;
+      tour.lookPitchOff = Math.max(-1.2, Math.min(1.2, tour.lookPitchOff - dy * 0.0045));
+    }
     cam.yaw -= dx * 0.0045;
     cam.pitch = Math.max(-1.48, Math.min(1.48, cam.pitch - dy * 0.0045));
   } else if (dragMode === 2) {
+    if (tour.playing) setTourPlaying(false);
     const r = rightVec();
     const s = parseFloat(document.getElementById('fly-speed').value) * 0.006;
     cam.pos[0] -= r[0] * dx * s;
     cam.pos[1] -= r[1] * dx * s;
     cam.pos[2] += dy * s;
   }
+  drawMinimap();
   dirty = true;
 });
 canvas.addEventListener('wheel', e => {
   e.preventDefault();
+  if (tour.playing) setTourPlaying(false);
   const f = fwdVec();
   const step = -Math.sign(e.deltaY) * parseFloat(document.getElementById('fly-speed').value) * 0.35;
   cam.pos[0] += f[0] * step;
   cam.pos[1] += f[1] * step;
   cam.pos[2] += f[2] * step;
+  drawMinimap();
   dirty = true;
 }, { passive: false });
 
 window.addEventListener('keydown', e => {
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+  if (e.code === 'KeyT' && !e.repeat) {
+    setTourPlaying(!tour.playing);
+    return;
+  }
   keys[e.code] = true;
 });
 window.addEventListener('keyup', e => { keys[e.code] = false; });
@@ -626,6 +1473,9 @@ function getParams() {
     max_depth: parseFloat(document.getElementById('max-depth').value),
     jpeg_q: parseInt(document.getElementById('jpeg-q').value),
     overlay_lidar: document.getElementById('overlay-lidar').checked,
+    overlay_traj: document.getElementById('overlay-traj').checked,
+    traj_cur_dist: tour.points.length >= 2 ? tour.dist : -1.0,
+    traj_cur_pos: tour.curPos,
   };
 }
 
@@ -640,6 +1490,7 @@ function connectWS() {
       const msg = JSON.parse(ev.data);
       if (msg.type === 'meta') {
         currentMeta = msg.meta;
+        setupTrajectory(currentMeta);
         updateSceneInfo(currentMeta);
         setPreset('origin');
       }
@@ -659,9 +1510,10 @@ function connectWS() {
     while (fpsHist.length > 20 && now - fpsHist[0] > 1000) fpsHist.shift();
     const fps = fpsHist.length > 1 ? ((fpsHist.length - 1) * 1000 / Math.max(1, now - fpsHist[0])) : 0;
     const kb = (blob.size / 1024).toFixed(1);
+    const tourBadge = tour.playing ? ` | TOUR ${tour.dist.toFixed(1)}/${tour.length.toFixed(1)}m` : '';
     hud.textContent =
       `Scene: ${currentMeta ? currentMeta.name : '-'} | ${canvas.width}x${canvas.height} | ` +
-      `${fps.toFixed(1)} FPS | ${kb} KB/frame\n` +
+      `${fps.toFixed(1)} FPS | ${kb} KB/frame${tourBadge}\n` +
       `Pos: (${cam.pos.map(v => v.toFixed(2)).join(', ')})  Yaw: ${(cam.yaw*57.3).toFixed(1)}°  Pitch: ${(cam.pitch*57.3).toFixed(1)}°`;
   };
 }
@@ -679,7 +1531,26 @@ function loop(now) {
   if (keys['KeyA']) { cam.pos[0]-=r[0]*spd*dt; cam.pos[1]-=r[1]*spd*dt; moved=true; }
   if (keys['KeyE'] || keys['Space']) { cam.pos[2]+=spd*dt; moved=true; }
   if (keys['KeyQ'] || keys['ControlLeft']) { cam.pos[2]-=spd*dt; moved=true; }
-  if (moved) dirty = true;
+  if (moved) {
+    if (tour.playing) setTourPlaying(false);
+    drawMinimap();
+    dirty = true;
+  } else if (tour.playing && tour.points.length >= 2 && tour.length > 1e-4) {
+    const tSpd = parseFloat(document.getElementById('tour-speed').value);
+    let nextDist = tour.dist + tSpd * dt;
+    if (nextDist >= tour.length) {
+      if (document.getElementById('tour-loop').checked) {
+        nextDist = nextDist % tour.length;
+        applyTourPose(nextDist, true, 0.0); // snap cleanly on loop wrap
+      } else {
+        nextDist = tour.length;
+        setTourPlaying(false);
+        applyTourPose(nextDist, false, dt);
+      }
+    } else {
+      applyTourPose(nextDist, false, dt);
+    }
+  }
 
   if (dirty && !pendingFrame && ws && ws.readyState === 1 && currentMeta) {
     pendingFrame = true;
@@ -690,10 +1561,15 @@ function loop(now) {
 }
 
 function updateSceneInfo(m) {
+  const t = m.traj || {};
+  const trajLine = t.count >= 2
+    ? `Trajectory: <b>${t.count}</b> pts, <b>${t.length} m</b> (${t.source})<br>`
+    : `Trajectory: 未找到<br>`;
   sceneInfo.innerHTML =
     `<b>${m.name}</b><br>` +
     `Gaussians: <b>${m.num_gaussians.toLocaleString()}</b> (${m.ply_mb} MB on GPU)<br>` +
     `LiDAR PCD: ${m.lidar_pts.toLocaleString()} pts<br>` +
+    trajLine +
     `Span: [${m.bbox_min.map(v=>v.toFixed(1)).join(', ')}] → [${m.bbox_max.map(v=>v.toFixed(1)).join(', ')}]<br>` +
     `Load Time: ${m.load_ms} ms`;
 }
@@ -751,6 +1627,7 @@ async function switchScene(name) {
   const data = await resp.json();
   if (data.meta) {
     currentMeta = data.meta;
+    setupTrajectory(currentMeta);
     updateSceneInfo(currentMeta);
     setPreset('origin');
     loadGallery(name);
@@ -772,6 +1649,7 @@ async function fetchScenes() {
   if (data.current) {
     sceneSelect.value = data.current;
     currentMeta = data.meta;
+    setupTrajectory(currentMeta);
     updateSceneInfo(currentMeta);
     setPreset('origin');
     loadGallery(data.current);
@@ -793,7 +1671,7 @@ document.getElementById('preset-snapshot').addEventListener('click', () => {
   a.click();
 });
 
-for (const id of ['render-mode','overlay-lidar','resolution','jpeg-q','fov','gs-scale','max-depth']) {
+for (const id of ['render-mode','overlay-traj','overlay-lidar','resolution','jpeg-q','fov','gs-scale','max-depth']) {
   document.getElementById(id).addEventListener('input', () => {
     document.getElementById('val-jpeg').textContent = document.getElementById('jpeg-q').value;
     document.getElementById('val-fov').textContent = document.getElementById('fov').value + '°';
@@ -804,6 +1682,92 @@ for (const id of ['render-mode','overlay-lidar','resolution','jpeg-q','fov','gs-
 }
 document.getElementById('fly-speed').addEventListener('input', e => {
   document.getElementById('val-speed').textContent = parseFloat(e.target.value).toFixed(1) + ' m/s';
+});
+
+// Trajectory tour controls
+document.getElementById('btn-tour-play').addEventListener('click', () => setTourPlaying(!tour.playing));
+document.getElementById('btn-tour-reset').addEventListener('click', () => {
+  tour.lookYawOff = 0.0;
+  tour.lookPitchOff = -0.04;
+  applyTourPose(0.0, true);
+});
+document.getElementById('btn-tour-recenter').addEventListener('click', () => {
+  tour.lookYawOff = 0.0;
+  tour.lookPitchOff = -0.04;
+  if (tour.points.length >= 2) applyTourPose(tour.dist, true);
+});
+document.getElementById('tour-progress').addEventListener('input', e => {
+  if (tour.length <= 1e-4) return;
+  const d = (parseInt(e.target.value) / 1000.0) * tour.length;
+  applyTourPose(d);
+});
+document.getElementById('tour-speed').addEventListener('input', e => {
+  document.getElementById('val-tour-speed').textContent = parseFloat(e.target.value).toFixed(1) + ' m/s';
+});
+document.getElementById('tour-height').addEventListener('input', e => {
+  const v = parseFloat(e.target.value);
+  document.getElementById('val-tour-height').textContent = (v >= 0 ? '+' : '') + v.toFixed(1) + ' m';
+  if (tour.points.length >= 2) applyTourPose(tour.dist);
+});
+document.getElementById('tour-smooth').addEventListener('input', e => {
+  document.getElementById('val-tour-smooth').textContent = parseFloat(e.target.value).toFixed(2);
+});
+document.getElementById('show-minimap').addEventListener('input', () => {
+  updateMinimapVisibility();
+  drawMinimap();
+});
+document.getElementById('btn-toggle-minimap').addEventListener('click', e => {
+  const collapsed = minimapBox.classList.toggle('collapsed');
+  e.target.textContent = collapsed ? '展开' : '收起';
+  if (!collapsed) drawMinimap();
+});
+document.getElementById('btn-tour-export').addEventListener('click', async () => {
+  if (!currentMeta || tour.points.length < 2) return;
+  const btn = document.getElementById('btn-tour-export');
+  const box = document.getElementById('tour-export-status');
+  const [W, H] = document.getElementById('resolution').value.split('x').map(Number);
+  btn.disabled = true;
+  btn.textContent = '⏳ 正在 GPU 渲染导出...';
+  box.textContent = '预计耗时 5~25 秒，导出期间实时画面会短暂暂停...';
+  try {
+    const resp = await fetch('/api/export_video', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        width: W,
+        height: H,
+        fps: 30,
+        fov: parseFloat(document.getElementById('fov').value),
+        speed: parseFloat(document.getElementById('tour-speed').value),
+        max_sec: 45.0,
+        height_offset: parseFloat(document.getElementById('tour-height').value),
+        smooth: parseFloat(document.getElementById('tour-smooth').value),
+        overlay_traj: document.getElementById('overlay-traj').checked,
+        show_minimap: document.getElementById('show-minimap').checked,
+        overlay_lidar: document.getElementById('overlay-lidar').checked,
+        mode: parseInt(document.getElementById('render-mode').value),
+        max_depth: parseFloat(document.getElementById('max-depth').value),
+        scale: parseFloat(document.getElementById('gs-scale').value),
+      }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || data.error) {
+      box.textContent = `导出失败: ${data.error || resp.statusText}`;
+    } else {
+      if (scenes[currentMeta.name]) {
+        scenes[currentMeta.name].has_tour_video = true;
+        scenes[currentMeta.name].tour_video_mb = data.size_mb;
+      }
+      const url = `${data.url}?t=${Date.now()}`;
+      box.innerHTML = `已保存 (${data.duration_sec}s, ${data.size_mb} MB, 用时 ${data.elapsed_sec}s)：<a href="${url}" target="_blank" style="color:#93c5fd;">预览</a> · <a href="${url}" download="${currentMeta.name}_tour.mp4" style="color:#46f5c3;">下载 MP4</a>`;
+    }
+  } catch (err) {
+    box.textContent = `导出异常: ${err}`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '🎬 导出漫游视频 (MP4)';
+    dirty = true;
+  }
 });
 
 document.querySelectorAll('.tab-btn').forEach(btn => {
@@ -832,7 +1796,7 @@ def create_app(data_dir: Path, lib_path: Path, initial_scene: str = None) -> web
     if scenes:
         pick = initial_scene if (initial_scene in scenes) else next(iter(scenes))
         s = scenes[pick]
-        engine.load_scene(pick, s["ply_path"], s["pcd_path"])
+        engine.load_scene(pick, s["ply_path"], s["pcd_path"], s["scene_dir"])
 
     render_lock = asyncio.Lock()
 
@@ -849,6 +1813,8 @@ def create_app(data_dir: Path, lib_path: Path, initial_scene: str = None) -> web
                 "stage2_vis": s["stage2_vis"],
                 "stage1_vis": s["stage1_vis"],
                 "renders": s["renders"],
+                "has_tour_video": s["has_tour_video"],
+                "tour_video_mb": s["tour_video_mb"],
             }
             for s in scenes.values()
         ]
@@ -862,8 +1828,52 @@ def create_app(data_dir: Path, lib_path: Path, initial_scene: str = None) -> web
             return web.json_response({"error": f"scene '{name}' not found"}, status=404)
         async with render_lock:
             s = scenes[name]
-            meta = await asyncio.to_thread(engine.load_scene, name, s["ply_path"], s["pcd_path"])
+            meta = await asyncio.to_thread(engine.load_scene, name, s["ply_path"], s["pcd_path"], s["scene_dir"])
         return web.json_response({"meta": meta})
+
+    async def handle_tour_video(request):
+        scene = request.match_info["scene"]
+        if "/" in scene or "\\" in scene or ".." in scene:
+            return web.Response(status=403)
+        path = data_dir / scene / "gs3d" / "tour.mp4"
+        if not path.exists():
+            return web.Response(status=404)
+        return web.FileResponse(path)
+
+    async def handle_export_video(request):
+        if not engine.current_scene:
+            return web.json_response({"error": "No scene loaded"}, status=400)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        scene = engine.current_scene
+        out_path = data_dir / scene / "gs3d" / "tour.mp4"
+        try:
+            async with render_lock:
+                res = await asyncio.to_thread(
+                    export_tour_video,
+                    engine,
+                    out_path,
+                    width=int(body.get("width", 960)),
+                    height=int(body.get("height", 720)),
+                    fps=int(body.get("fps", 30)),
+                    fov=float(body.get("fov", 65.0)),
+                    speed=float(body.get("speed", 6.0)),
+                    max_sec=float(body.get("max_sec", 45.0)),
+                    height_offset=float(body.get("height_offset", 0.5)),
+                    smooth=float(body.get("smooth", 0.60)),
+                    overlay_traj=bool(body.get("overlay_traj", True)),
+                    show_minimap=bool(body.get("show_minimap", True)),
+                    overlay_lidar=bool(body.get("overlay_lidar", False)),
+                    mode=int(body.get("mode", 0)),
+                    max_depth=float(body.get("max_depth", 35.0)),
+                    scale=float(body.get("scale", 1.0)),
+                )
+            res["url"] = f"/media/{scene}/tour.mp4"
+            return web.json_response(res)
+        except Exception as e:
+            return web.json_response({"error": str(e)}, status=500)
 
     async def handle_media(request):
         scene = request.match_info["scene"]
@@ -902,13 +1912,21 @@ def create_app(data_dir: Path, lib_path: Path, initial_scene: str = None) -> web
                 max_depth = float(req.get("max_depth", 35.0))
                 jpeg_q = max(30, min(98, int(req.get("jpeg_q", 82))))
                 overlay_lidar = bool(req.get("overlay_lidar", False))
+                overlay_traj = bool(req.get("overlay_traj", False))
+                traj_cur_dist = float(req.get("traj_cur_dist", -1.0))
+                raw_cur_pos = req.get("traj_cur_pos", None)
+                traj_cur_pos = np.asarray(raw_cur_pos, dtype=np.float32) if raw_cur_pos is not None else None
 
                 R_wc = yaw_pitch_to_Rwc(yaw, pitch)
 
                 def _render_jpeg():
                     bgr, _ = engine.render_bgr(
                         R_wc, pos, W, H, fov_deg=fov, scaling_mod=scale,
-                        mode=mode, max_depth=max_depth, overlay_lidar=overlay_lidar
+                        mode=mode, max_depth=max_depth,
+                        overlay_lidar=overlay_lidar,
+                        overlay_traj=overlay_traj,
+                        traj_cur_dist=traj_cur_dist,
+                        traj_cur_pos=traj_cur_pos,
                     )
                     ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_q])
                     return buf.tobytes() if ok else b""
@@ -925,6 +1943,8 @@ def create_app(data_dir: Path, lib_path: Path, initial_scene: str = None) -> web
     app.router.add_get("/", handle_index)
     app.router.add_get("/api/scenes", handle_scenes)
     app.router.add_post("/api/load", handle_load)
+    app.router.add_post("/api/export_video", handle_export_video)
+    app.router.add_get("/media/{scene}/tour.mp4", handle_tour_video)
     app.router.add_get("/media/{scene}/{folder}/{filename}", handle_media)
     app.router.add_get("/ws", handle_ws)
     return app
@@ -937,7 +1957,42 @@ def main():
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR, help="Directory containing <scene>/gs3d/point_cloud.ply")
     parser.add_argument("--lib", type=Path, default=DEFAULT_LIB_PATH, help="Path to liblightning.gs3d.so")
     parser.add_argument("--scene", default=None, help="Initial scene name to load")
+    parser.add_argument("--export-video", type=Path, default=None, help="Export smoothed trajectory tour MP4 and exit")
+    parser.add_argument("--video-width", type=int, default=960, help="Tour video width (default: 960)")
+    parser.add_argument("--video-height", type=int, default=720, help="Tour video height (default: 720)")
+    parser.add_argument("--video-fps", type=int, default=30, help="Tour video FPS (default: 30)")
+    parser.add_argument("--video-fov", type=float, default=65.0, help="Tour video FOV in deg (default: 65.0)")
+    parser.add_argument("--video-speed", type=float, default=6.0, help="Tour speed in m/s (default: 6.0)")
+    parser.add_argument("--video-max-sec", type=float, default=45.0, help="Max video duration in sec (default: 45.0)")
+    parser.add_argument("--video-height-offset", type=float, default=0.5, help="Camera Z offset above trajectory in m (default: 0.5)")
+    parser.add_argument("--video-smooth", type=float, default=0.60, help="Gimbal damping smooth level 0..0.95 (default: 0.60)")
+    parser.add_argument("--no-traj", action="store_true", help="Disable 3D trajectory line overlay in exported video")
+    parser.add_argument("--no-minimap", action="store_true", help="Disable 2D BEV minimap overlay in exported video")
     args = parser.parse_args()
+
+    if args.export_video is not None:
+        scenes = discover_scenes(args.data_dir)
+        if not scenes:
+            raise SystemExit(f"[Viewer] No 3DGS scenes found under {args.data_dir}")
+        pick = args.scene if (args.scene in scenes) else next(iter(scenes))
+        s = scenes[pick]
+        engine = GS3DRenderEngine(args.lib)
+        engine.load_scene(pick, s["ply_path"], s["pcd_path"], s["scene_dir"])
+        export_tour_video(
+            engine,
+            args.export_video,
+            width=args.video_width,
+            height=args.video_height,
+            fps=args.video_fps,
+            fov=args.video_fov,
+            speed=args.video_speed,
+            max_sec=args.video_max_sec,
+            height_offset=args.video_height_offset,
+            smooth=args.video_smooth,
+            overlay_traj=not args.no_traj,
+            show_minimap=not args.no_minimap,
+        )
+        return
 
     print(f"[Viewer] Starting on http://{args.host}:{args.port} (data={args.data_dir})")
     app = create_app(args.data_dir, args.lib, args.scene)
