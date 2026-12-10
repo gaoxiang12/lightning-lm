@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <iomanip>
 #include <limits>
@@ -97,27 +98,91 @@ cv::Mat NDTAnchorMap::ColorizeDepth(const cv::Mat& depth_f32, float max_depth) {
     return colored;
 }
 
-void NDTAnchorMap::BuildFromGlobalCloud(const CloudPtr& global_cloud) {
+bool NDTAnchorMap::IsInEgoCorridor(const Eigen::Vector3d& p) const {
+    if (opt_.ego_clear_radius <= 1e-3 || ego_traj_pts_.empty()) return false;
+    const double r2 = opt_.ego_clear_radius * opt_.ego_clear_radius;
+    const double inv_c = 1.0 / ego_cell_size_;
+    const int gx = static_cast<int>(std::floor(p.x() * inv_c));
+    const int gy = static_cast<int>(std::floor(p.y() * inv_c));
+    for (int dx = -1; dx <= 1; ++dx) {
+        for (int dy = -1; dy <= 1; ++dy) {
+            auto it = ego_grid_.find(Eigen::Vector2i(gx + dx, gy + dy));
+            if (it == ego_grid_.end()) continue;
+            for (int idx : it->second) {
+                const auto& c = ego_traj_pts_[idx];
+                const double dz = p.z() - c.z();
+                if (dz < opt_.ego_clear_z_min || dz > opt_.ego_clear_z_max) continue;
+                const double rx = p.x() - c.x();
+                const double ry = p.y() - c.y();
+                if (rx * rx + ry * ry <= r2) return true;
+            }
+        }
+    }
+    return false;
+}
+
+void NDTAnchorMap::BuildFromGlobalCloud(const CloudPtr& global_cloud,
+                                        const std::vector<Eigen::Vector3d>& traj_cam_positions) {
     anchors_.clear();
     planar_anchor_ids_.clear();
     non_planar_anchor_ids_.clear();
+    ego_traj_pts_.clear();
+    ego_grid_.clear();
     stats_ = NDTStats{};
     if (!global_cloud || global_cloud->empty()) {
         LOG(WARNING) << "[NDTAnchor] Global cloud is empty.";
         return;
     }
 
+    // 构建连续轨迹走廊空间哈希索引（对稀疏关键帧线段做线性加密，防止走廊漏缝）
+    if (opt_.ego_clear_radius > 1e-3 && !traj_cam_positions.empty()) {
+        ego_cell_size_ = std::max(0.5, opt_.ego_clear_radius);
+        const double step_m = std::max(0.10, 0.35 * opt_.ego_clear_radius);
+        ego_traj_pts_.reserve(traj_cam_positions.size() * 2);
+        for (size_t i = 0; i < traj_cam_positions.size(); ++i) {
+            ego_traj_pts_.push_back(traj_cam_positions[i]);
+            if (i + 1 < traj_cam_positions.size()) {
+                Eigen::Vector3d diff = traj_cam_positions[i + 1] - traj_cam_positions[i];
+                double dist = diff.norm();
+                if (dist > step_m && dist < 15.0) {
+                    int n_sub = static_cast<int>(std::ceil(dist / step_m));
+                    for (int k = 1; k < n_sub; ++k) {
+                        double a = static_cast<double>(k) / static_cast<double>(n_sub);
+                        ego_traj_pts_.push_back(traj_cam_positions[i] + a * diff);
+                    }
+                }
+            }
+        }
+        const double inv_c = 1.0 / ego_cell_size_;
+        ego_grid_.reserve(ego_traj_pts_.size());
+        for (int i = 0; i < static_cast<int>(ego_traj_pts_.size()); ++i) {
+            Eigen::Vector2i gk(static_cast<int>(std::floor(ego_traj_pts_[i].x() * inv_c)),
+                               static_cast<int>(std::floor(ego_traj_pts_[i].y() * inv_c)));
+            ego_grid_[gk].push_back(i);
+        }
+    }
+
     const double inv_v = 1.0 / opt_.voxel_size;
     std::unordered_map<Eigen::Vector3i, std::vector<Eigen::Vector3d>, GridKeyHash> grid;
     grid.reserve(global_cloud->size() / 8 + 1024);
 
+    size_t ego_carved_pts = 0;
     for (const auto& pt : global_cloud->points) {
         if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z)) continue;
         Eigen::Vector3d p(pt.x, pt.y, pt.z);
+        if (IsInEgoCorridor(p)) {
+            ++ego_carved_pts;
+            continue;
+        }
         Eigen::Vector3i key(static_cast<int>(std::floor(p.x() * inv_v)),
                             static_cast<int>(std::floor(p.y() * inv_v)),
                             static_cast<int>(std::floor(p.z() * inv_v)));
         grid[key].push_back(p);
+    }
+    if (ego_carved_pts > 0) {
+        LOG(INFO) << "[NDTAnchor] Carved " << ego_carved_pts << " ego-vehicle/corridor points (r="
+                  << opt_.ego_clear_radius << "m, dz=[" << opt_.ego_clear_z_min << ", " << opt_.ego_clear_z_max
+                  << "]m across " << ego_traj_pts_.size() << " traj samples)";
     }
 
     anchors_.reserve(grid.size());
@@ -541,9 +606,170 @@ void NDTAnchorMap::RasterizePlanarForView(OfflineView& view, bool render_class_v
         }
     }
 
+    // 若存在 SAM 3 语义掩码：
+    //   1. dynamic_mask（行人）清除其上的 map_depth / fused_depth（防单帧行人点云污染背景深度与 PromptDA）；
+    //   2. sky_mask（高置信度语义天空）清除误投影到天空区域的漂浮噪声 Planar/Map 深度（如残留动点/拖尾点云）！
+    const bool has_sam_sky = (!view.sky_mask.empty() && view.sky_mask.rows == H && view.sky_mask.cols == W);
+    if (!view.dynamic_mask.empty() && view.dynamic_mask.rows == H && view.dynamic_mask.cols == W) {
+        view.map_depth.setTo(0.0f, view.dynamic_mask > 0);
+        view.fused_depth.setTo(0.0f, view.dynamic_mask > 0);
+    }
+    if (has_sam_sky) {
+        view.planar_depth.setTo(0.0f, view.sky_mask > 0);
+        view.planar_vid.setTo(-1, view.sky_mask > 0);
+        view.map_depth.setTo(0.0f, view.sky_mask > 0);
+        view.fused_depth.setTo(0.0f, view.sky_mask > 0);
+    } else {
+        // 若尚未由 SAM 3 注入语义天空掩码，回退至零依赖几何+光度天空估计
+        view.sky_mask = EstimateSkyMask(view);
+    }
+
     if (render_class_vis) {
         RasterizeClassVisForView(view);
     }
+}
+
+cv::Mat NDTAnchorMap::EstimateSkyMask(const OfflineView& view) {
+    const int W = view.width;
+    const int H = view.height;
+    if (W <= 0 || H <= 0 || view.image_bgr.empty()) {
+        return cv::Mat();
+    }
+
+    // 1. Build dilated LiDAR validity mask (strictly protects rooflines, poles, trees from false sky labeling)
+    cv::Mat lidar_valid = cv::Mat::zeros(H, W, CV_8UC1);
+    auto mark_valid = [&](const cv::Mat& dmap) {
+        if (dmap.empty() || dmap.rows != H || dmap.cols != W) return;
+        for (int y = 0; y < H; ++y) {
+            const float* dp = dmap.ptr<float>(y);
+            uint8_t* mp = lidar_valid.ptr<uint8_t>(y);
+            for (int x = 0; x < W; ++x) {
+                if (dp[x] > 0.05f && std::isfinite(dp[x])) mp[x] = 255;
+            }
+        }
+    };
+    mark_valid(view.fused_depth);
+    mark_valid(view.map_depth);
+    mark_valid(view.sparse_depth);
+
+    cv::Mat lidar_dilated;
+    cv::dilate(lidar_valid, lidar_dilated, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(3, 3)));
+
+    // 2. Smooth local RGB gradient magnitude (normalized by 0.25 so Sobel reflects per-pixel slope in [0, 1])
+    cv::Mat gray_u8, gray_f32, gx, gy, grad_mag, grad_smooth;
+    cv::cvtColor(view.image_bgr, gray_u8, cv::COLOR_BGR2GRAY);
+    gray_u8.convertTo(gray_f32, CV_32FC1, 1.0 / 255.0);
+    cv::Sobel(gray_f32, gx, CV_32F, 1, 0, 3, 0.25);
+    cv::Sobel(gray_f32, gy, CV_32F, 0, 1, 3, 0.25);
+    cv::magnitude(gx, gy, grad_mag);
+    cv::boxFilter(grad_mag, grad_smooth, CV_32F, cv::Size(5, 5));
+
+    // 3. Geometric up-direction check (world +Z if gravity-aligned, else camera -Y)
+    const Eigen::Vector3d cam_up_w = -view.R_wc.col(1);
+    const bool use_world_z = (cam_up_w.z() > 0.5);
+    const float r20 = static_cast<float>(view.R_wc(2, 0));
+    const float r21 = static_cast<float>(view.R_wc(2, 1));
+    const float r22 = static_cast<float>(view.R_wc(2, 2));
+    const float inv_fx = 1.0f / std::max(1.0f, static_cast<float>(view.fx));
+    const float inv_fy = 1.0f / std::max(1.0f, static_cast<float>(view.fy));
+    const float cx = static_cast<float>(view.cx);
+    const float cy = static_cast<float>(view.cy);
+
+    cv::Mat sky_cand = cv::Mat::zeros(H, W, CV_8UC1);
+    cv::Mat bright_mask = cv::Mat::zeros(H, W, CV_8UC1);
+    constexpr float kInv255 = 1.0f / 255.0f;
+
+    for (int y = 0; y < H; ++y) {
+        const cv::Vec3b* bgr_row = view.image_bgr.ptr<cv::Vec3b>(y);
+        const uint8_t* lid_row = lidar_dilated.ptr<uint8_t>(y);
+        const float* g_row = grad_smooth.ptr<float>(y);
+        uint8_t* cand_row = sky_cand.ptr<uint8_t>(y);
+        uint8_t* br_row = bright_mask.ptr<uint8_t>(y);
+        const float ry = (static_cast<float>(y) - cy) * inv_fy;
+
+        for (int x = 0; x < W; ++x) {
+            if (lid_row[x] > 0) continue;
+
+            const float rx = (static_cast<float>(x) - cx) * inv_fx;
+            const float inv_n = 1.0f / std::sqrt(rx * rx + ry * ry + 1.0f);
+            const float elev = use_world_z ? ((r20 * rx + r21 * ry + r22) * inv_n) : (-ry * inv_n);
+            if (elev < -0.02f) continue;
+
+            const float b = bgr_row[x][0] * kInv255;
+            const float g = bgr_row[x][1] * kInv255;
+            const float r = bgr_row[x][2] * kInv255;
+            const float cmax = std::max({r, g, b});
+            const float cmin = std::min({r, g, b});
+            const float sat = (cmax > 1e-4f) ? ((cmax - cmin) / cmax) : 0.0f;
+
+            if (cmax >= 0.78f) br_row[x] = 255;
+
+            const bool is_overcast_white = (cmax >= 0.72f && sat <= 0.28f && b >= r - 0.06f);
+            const bool is_blue_sky = (b >= 0.55f && b >= r + 0.04f && b >= g * 0.94f && cmax >= 0.58f);
+            const bool is_smooth = (g_row[x] < 0.050f);
+
+            if ((is_overcast_white || is_blue_sky) && is_smooth) {
+                cand_row[x] = 255;
+            }
+        }
+    }
+
+    // 4. Connected-component filtering: keep components anchored to top border or bright upper-sky pockets
+    cv::Mat labels, stats, centroids;
+    const int num_cc = cv::connectedComponentsWithStats(sky_cand, labels, stats, centroids, 8, CV_32S);
+    std::vector<uint8_t> keep_cc(static_cast<size_t>(num_cc), 0);
+    std::vector<int> cc_bright_cnt(static_cast<size_t>(num_cc), 0);
+
+    for (int y = 0; y < H; ++y) {
+        const int32_t* lp = labels.ptr<int32_t>(y);
+        const uint8_t* bp = bright_mask.ptr<uint8_t>(y);
+        for (int x = 0; x < W; ++x) {
+            int lbl = lp[x];
+            if (lbl > 0 && bp[x] > 0) cc_bright_cnt[lbl]++;
+        }
+    }
+
+    for (int c = 1; c < num_cc; ++c) {
+        const int top_y = stats.at<int>(c, cv::CC_STAT_TOP);
+        const int area = stats.at<int>(c, cv::CC_STAT_AREA);
+        const double cy_cc = centroids.at<double>(c, 1);
+        const bool touches_top = (top_y <= 2 && area >= 64);
+        const bool bright_pocket =
+            (cy_cc < 0.45 * static_cast<double>(H) && area >= 250 && cc_bright_cnt[c] * 10 >= area * 8);
+        if (touches_top || bright_pocket) {
+            keep_cc[c] = 1;
+        }
+    }
+
+    cv::Mat sky_mask = cv::Mat::zeros(H, W, CV_8UC1);
+    for (int y = 0; y < H; ++y) {
+        const int32_t* lp = labels.ptr<int32_t>(y);
+        uint8_t* sp = sky_mask.ptr<uint8_t>(y);
+        for (int x = 0; x < W; ++x) {
+            int lbl = lp[x];
+            if (lbl > 0 && keep_cc[lbl]) sp[x] = 255;
+        }
+    }
+
+    // Fill 1px JPEG noise inside sky, absorb 2px bright-sky fringe along tree crowns to prevent white halos,
+    // and strictly re-exclude dilated LiDAR pixels so foreground geometry silhouettes remain intact.
+    cv::morphologyEx(sky_mask, sky_mask, cv::MORPH_CLOSE,
+                     cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(5, 5)));
+    cv::Mat sky_grow;
+    cv::dilate(sky_mask, sky_grow, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(5, 5)));
+    for (int y = 0; y < H; ++y) {
+        const uint8_t* gp = sky_grow.ptr<uint8_t>(y);
+        const uint8_t* bp = bright_mask.ptr<uint8_t>(y);
+        const uint8_t* lp = lidar_dilated.ptr<uint8_t>(y);
+        uint8_t* sp = sky_mask.ptr<uint8_t>(y);
+        for (int x = 0; x < W; ++x) {
+            if (gp[x] > 0 && bp[x] > 0 && lp[x] == 0) {
+                sp[x] = 255;
+            }
+        }
+    }
+    sky_mask.setTo(0, lidar_dilated > 0);
+    return sky_mask;
 }
 
 void NDTAnchorMap::RasterizeClassVisForView(OfflineView& view) const {
@@ -609,6 +835,33 @@ void NDTAnchorMap::RasterizeClassVisForView(OfflineView& view) const {
             }
         }
     }
+    // 叠加天空掩码（淡青色）与动态行人掩码（品红色）便于 Stage-1 核验 SAM 3 分割质量
+    if (!view.sky_mask.empty() && view.sky_mask.rows == H && view.sky_mask.cols == W) {
+        for (int y = 0; y < H; ++y) {
+            const uint8_t* sp = view.sky_mask.ptr<uint8_t>(y);
+            cv::Vec3b* bptr = blended.ptr<cv::Vec3b>(y);
+            for (int x = 0; x < W; ++x) {
+                if (sp[x] > 0) {
+                    bptr[x][0] = static_cast<uint8_t>(0.45 * bptr[x][0] + 0.55 * 240);
+                    bptr[x][1] = static_cast<uint8_t>(0.45 * bptr[x][1] + 0.55 * 220);
+                    bptr[x][2] = static_cast<uint8_t>(0.45 * bptr[x][2] + 0.55 * 40);
+                }
+            }
+        }
+    }
+    if (!view.dynamic_mask.empty() && view.dynamic_mask.rows == H && view.dynamic_mask.cols == W) {
+        for (int y = 0; y < H; ++y) {
+            const uint8_t* dp = view.dynamic_mask.ptr<uint8_t>(y);
+            cv::Vec3b* bptr = blended.ptr<cv::Vec3b>(y);
+            for (int x = 0; x < W; ++x) {
+                if (dp[x] > 0) {
+                    bptr[x][0] = static_cast<uint8_t>(0.30 * bptr[x][0] + 0.70 * 220);
+                    bptr[x][1] = static_cast<uint8_t>(0.30 * bptr[x][1] + 0.70 * 30);
+                    bptr[x][2] = static_cast<uint8_t>(0.30 * bptr[x][2] + 0.70 * 255);
+                }
+            }
+        }
+    }
     view.ndt_class_vis = blended;
 }
 
@@ -659,14 +912,18 @@ std::vector<InitialSubGaussian> NDTAnchorMap::SpawnInitialGaussians(std::vector<
     };
     std::vector<BestViewInfo> best_view_for_anchor(anchors_.size());
 
-    // 统计每个 (anchor, view) 的可见像素数
+    // 统计每个 (anchor, view) 的可见像素数（跳过动态行人遮挡像素）
     for (int vi : train_indices) {
         const auto& view = views[vi];
+        const bool has_dyn = (!view.dynamic_mask.empty() && view.dynamic_mask.rows == view.height &&
+                              view.dynamic_mask.cols == view.width);
         std::unordered_map<int, int> pixel_counts;
         pixel_counts.reserve(2048);
         for (int y = 0; y < view.height; ++y) {
             const int32_t* vid_row = view.planar_vid.ptr<int32_t>(y);
+            const uint8_t* dyn_row = has_dyn ? view.dynamic_mask.ptr<uint8_t>(y) : nullptr;
             for (int x = 0; x < view.width; ++x) {
+                if (dyn_row != nullptr && dyn_row[x] > 0) continue;
                 int vid = vid_row[x];
                 if (vid >= 0) pixel_counts[vid]++;
             }
@@ -725,9 +982,13 @@ std::vector<InitialSubGaussian> NDTAnchorMap::SpawnInitialGaussians(std::vector<
             anchor_pixels[aid] = {};
         }
 
+        const bool has_dyn = (!view.dynamic_mask.empty() && view.dynamic_mask.rows == H &&
+                              view.dynamic_mask.cols == W);
         for (int y = 0; y < H; ++y) {
             const int32_t* vid_row = view.planar_vid.ptr<int32_t>(y);
+            const uint8_t* dyn_row = has_dyn ? view.dynamic_mask.ptr<uint8_t>(y) : nullptr;
             for (int x = 0; x < W; ++x) {
+                if (dyn_row != nullptr && dyn_row[x] > 0) continue;
                 int vid = vid_row[x];
                 if (vid >= 0 && best_view_for_anchor[vid].view_idx == view_idx) {
                     anchor_pixels[vid].emplace_back(x, y);
@@ -872,6 +1133,16 @@ std::vector<InitialSubGaussian> NDTAnchorMap::SpawnInitialGaussians(std::vector<
                 int iv = static_cast<int>(std::round(v));
                 if (iu < 0 || iu >= view.width || iv < 0 || iv >= view.height) continue;
 
+                // 动态目标（行人）与语义天空遮挡剔除：严禁将行人颜色染到背景点，也自动丢弃仅出现在行人/天空区的浮空动点
+                if (!view.dynamic_mask.empty() && view.dynamic_mask.rows == view.height &&
+                    view.dynamic_mask.cols == view.width && view.dynamic_mask.ptr<uint8_t>(iv)[iu] > 0) {
+                    continue;
+                }
+                if (!view.sky_mask.empty() && view.sky_mask.rows == view.height &&
+                    view.sky_mask.cols == view.width && view.sky_mask.ptr<uint8_t>(iv)[iu] > 0) {
+                    continue;
+                }
+
                 // Planar 硬遮挡校验：被前景墙面挡住的点严禁着色！
                 float pd = view.planar_depth.ptr<float>(iv)[iu];
                 if (pd > 0.0f && static_cast<float>(d) > pd + static_cast<float>(opt_.occ_depth_tol)) continue;
@@ -926,17 +1197,25 @@ std::vector<InitialSubGaussian> NDTAnchorMap::SpawnInitialGaussians(std::vector<
         const int ps = std::max(4, opt_.completion_patch_size);
         const int n_train = static_cast<int>(train_indices.size());
         std::vector<std::vector<InitialSubGaussian>> free_per_view(n_train);
+        std::vector<const cv::Mat*> train_comp_ptrs(n_train, nullptr);
+        std::vector<Eigen::Matrix3d> train_R_cw(n_train);
+        for (int ti = 0; ti < n_train; ++ti) {
+            const auto& tv = views[train_indices[ti]];
+            const cv::Mat& tc =
+                !tv.promptda_map.empty()
+                    ? tv.promptda_map
+                    : (!tv.promptda_sparse.empty()
+                           ? tv.promptda_sparse
+                           : (!tv.completed_sparse.empty() ? tv.completed_sparse : tv.completed_fused));
+            if (!tc.empty()) train_comp_ptrs[ti] = &tc;
+            train_R_cw[ti] = tv.R_wc.transpose();
+        }
+        std::atomic<size_t> mv_rejected_cnt{0};
 #pragma omp parallel for schedule(dynamic)
         for (int ti = 0; ti < n_train; ++ti) {
             const auto& view = views[train_indices[ti]];
-            // 方案 A：优先使用离线 5cm 全局地图驱动的 PromptDA-Large 深度，其次回退在线滑窗版/SPNet
-            const cv::Mat& comp =
-                !view.promptda_map.empty()
-                    ? view.promptda_map
-                    : (!view.promptda_sparse.empty()
-                           ? view.promptda_sparse
-                           : (!view.completed_sparse.empty() ? view.completed_sparse : view.completed_fused));
-            if (comp.empty()) continue;
+            if (train_comp_ptrs[ti] == nullptr) continue;
+            const cv::Mat& comp = *train_comp_ptrs[ti];
 
             cv::Mat dgx, dgy, dedge;
             cv::Sobel(comp, dgx, CV_32F, 1, 0, 3);
@@ -950,36 +1229,120 @@ std::vector<InitialSubGaussian> NDTAnchorMap::SpawnInitialGaussians(std::vector<
                     int y1 = std::min(y0 + ps, view.height);
                     int x1 = std::min(x0 + ps, view.width);
 
-                    // 若该 patch 已有 >=25% 像素被 Planar/Fused 雷达深度覆盖，跳过，不污染雷达已知区域；
-                    // 稀疏 16 线雷达的线间空洞允许在非雷达像素处补充 Free 高斯
+                    // 若该 patch 已有 >=25% 像素被 Planar/Fused 雷达深度覆盖，或包含任何天空/动态目标像素，跳过！
+                    // （防止 PromptDA 在天空边缘或动态目标边缘产生半空悬浮伪影）
                     const int patch_px = (y1 - y0) * (x1 - x0);
                     int lidar_px = 0;
-                    float best_d = 1e9f;
-                    int bx = -1, by = -1;
+                    int sky_px = 0;
+                    int dyn_px = 0;
+                    struct CandPx {
+                        float d;
+                        int x;
+                        int y;
+                    };
+                    std::vector<CandPx> cands;
+                    cands.reserve(patch_px);
+                    const bool has_sky = (!view.sky_mask.empty() && view.sky_mask.rows == view.height &&
+                                          view.sky_mask.cols == view.width);
+                    const bool has_dyn = (!view.dynamic_mask.empty() && view.dynamic_mask.rows == view.height &&
+                                          view.dynamic_mask.cols == view.width);
                     for (int y = y0; y < y1; ++y) {
                         const float* fptr = view.fused_depth.ptr<float>(y);
                         const float* cptr = comp.ptr<float>(y);
                         const float* eptr = dedge.ptr<float>(y);
+                        const uint8_t* sptr = has_sky ? view.sky_mask.ptr<uint8_t>(y) : nullptr;
+                        const uint8_t* dptr = has_dyn ? view.dynamic_mask.ptr<uint8_t>(y) : nullptr;
                         for (int x = x0; x < x1; ++x) {
+                            if (dptr != nullptr && dptr[x] > 0) {
+                                dyn_px++;
+                                continue;
+                            }
                             if (fptr[x] > 0.0f) {
                                 lidar_px++;
                                 continue;
                             }
+                            if (sptr != nullptr && sptr[x] > 0) {
+                                sky_px++;
+                                continue;
+                            }
                             float cd = cptr[x];
                             if (cd > static_cast<float>(opt_.min_depth) &&
-                                cd < static_cast<float>(opt_.completion_max_depth) && eptr[x] < 0.30f) {
-                                if (cd < best_d) {
-                                    best_d = cd;
-                                    bx = x;
-                                    by = y;
-                                }
+                                cd < static_cast<float>(opt_.completion_max_depth) &&
+                                eptr[x] < std::min(0.25f, 0.08f * cd)) {
+                                cands.push_back({cd, x, y});
                             }
                         }
                     }
-                    if (lidar_px * 4 >= patch_px || bx < 0) continue;
+                    if (lidar_px * 4 >= patch_px || sky_px > 0 || dyn_px > 0 || cands.size() < 4) continue;
+
+                    // 取中位深度像素而非最小深度，避免前景边缘离群点产生半空浮团
+                    const size_t mid = cands.size() / 2;
+                    std::nth_element(cands.begin(), cands.begin() + mid, cands.end(),
+                                     [](const CandPx& a, const CandPx& b) { return a.d < b.d; });
+                    const float best_d = cands[mid].d;
+                    const int bx = cands[mid].x;
+                    const int by = cands[mid].y;
 
                     Eigen::Vector3d pc((bx - view.cx) * best_d / view.fx, (by - view.cy) * best_d / view.fy, best_d);
                     Eigen::Vector3d pw = view.R_wc * pc + view.t_wc;
+                    if (IsInEgoCorridor(pw)) continue;
+
+                    // Multi-view depth consistency & LiDAR free-space conflict check across neighboring training views
+                    if (opt_.completion_mv_check && n_train >= 3) {
+                        int checked_nb = 0;
+                        int consistent_nb = 0;
+                        bool hard_reject = false;
+                        const int offsets[4] = {-2, -1, 1, 2};
+                        for (int off : offsets) {
+                            int nb_ti = ti + off;
+                            if (nb_ti < 0 || nb_ti >= n_train) continue;
+                            const auto& nb = views[train_indices[nb_ti]];
+                            Eigen::Vector3d p_nb = train_R_cw[nb_ti] * (pw - nb.t_wc);
+                            double z_nb = p_nb.z();
+                            if (z_nb <= opt_.min_depth || z_nb > opt_.max_depth) continue;
+                            int nu = static_cast<int>(std::lround(nb.fx * p_nb.x() / z_nb + nb.cx));
+                            int nv = static_cast<int>(std::lround(nb.fy * p_nb.y() / z_nb + nb.cy));
+                            if (nu < 2 || nu >= nb.width - 2 || nv < 2 || nv >= nb.height - 2) continue;
+
+                            // Reject if candidate projects into sky in any neighbor view
+                            if (!nb.sky_mask.empty() && nb.sky_mask.rows == nb.height &&
+                                nb.sky_mask.cols == nb.width && nb.sky_mask.ptr<uint8_t>(nv)[nu] > 0) {
+                                hard_reject = true;
+                                break;
+                            }
+                            if (!nb.dynamic_mask.empty() && nb.dynamic_mask.rows == nb.height &&
+                                nb.dynamic_mask.cols == nb.width && nb.dynamic_mask.ptr<uint8_t>(nv)[nu] > 0) {
+                                continue;
+                            }
+
+                            float nb_lidar = (!nb.fused_depth.empty()) ? nb.fused_depth.ptr<float>(nv)[nu] : 0.0f;
+                            if (nb_lidar > 0.3f) {
+                                // Hard reject if candidate floats in open air in front of a real LiDAR surface
+                                double fs_tol = std::max(0.35, 0.08 * static_cast<double>(nb_lidar));
+                                if (z_nb < static_cast<double>(nb_lidar) - fs_tol) {
+                                    hard_reject = true;
+                                    break;
+                                }
+                            }
+                            float nb_ref = (nb_lidar > 0.3f)
+                                               ? nb_lidar
+                                               : ((train_comp_ptrs[nb_ti] != nullptr)
+                                                      ? train_comp_ptrs[nb_ti]->ptr<float>(nv)[nu]
+                                                      : 0.0f);
+                            if (nb_ref > 0.3f) {
+                                checked_nb++;
+                                double rel_tol = std::max(0.35, 0.12 * std::max(z_nb, static_cast<double>(nb_ref)));
+                                if (std::abs(z_nb - static_cast<double>(nb_ref)) <= rel_tol) {
+                                    consistent_nb++;
+                                }
+                            }
+                        }
+                        if (hard_reject || (checked_nb > 0 && consistent_nb == 0)) {
+                            mv_rejected_cnt.fetch_add(1, std::memory_order_relaxed);
+                            continue;
+                        }
+                    }
+
                     double s = std::clamp(0.85 * static_cast<double>(ps) * best_d / focal, 0.025, 0.30);
 
                     InitialSubGaussian g;
@@ -1024,6 +1387,10 @@ std::vector<InitialSubGaussian> NDTAnchorMap::SpawnInitialGaussians(std::vector<
         result.reserve(result.size() + dedup_free.size());
         for (auto& kv : dedup_free) {
             result.push_back(std::move(kv.second));
+        }
+        if (opt_.completion_mv_check) {
+            LOG(INFO) << "[NDTAnchor] Multi-view PromptDA consistency check rejected " << mv_rejected_cnt.load()
+                      << " inconsistent/floating completion candidates (kept " << dedup_free.size() << ").";
         }
     }
 

@@ -117,6 +117,10 @@ class GaussianModel {
     torch::Tensor getFeaturesDc();
     torch::Tensor getFeaturesRest();
     torch::Tensor getOpacity();
+    /// Returns (filtered_scales, filtered_opacity) with 3D Mip-Splatting smoothing filter when active
+    std::pair<torch::Tensor, torch::Tensor> getScalingAndOpacityWith3DFilter();
+    /// Recomputes per-Gaussian 3D Mip-Splatting smoothing scale s_3D = c / max_sampling_rate across train cameras
+    void compute3DFilter(const std::vector<std::shared_ptr<Camera>>& train_cameras);
     torch::Tensor getCovariance(int scaling_modifier);
     torch::Tensor getExposure();
 
@@ -131,9 +135,11 @@ class GaussianModel {
                               torch::Tensor& new_scaling, torch::Tensor& new_rotation,
                               const std::vector<unsigned long>& new_anchor_kfs);
 
-    /// 紧耦合 NDT-Anchored 受限增密（切平面内各向异性分裂继承 parent_ndt_idx_、渐进配额）与低不透明度裁剪
+    /// 紧耦合 NDT-Anchored 受限增密（切平面内各向异性分裂继承 parent_ndt_idx_、渐进配额）与低不透明度/单视角浮尘裁剪
     void densifyAndPruneNDT(const torch::Tensor& avg_grad, float grad_thresh, int64_t max_gaussians,
-                             float min_opacity, int64_t max_add_per_round = 38000);
+                             float min_opacity, int64_t max_add_per_round = 38000,
+                             const torch::Tensor& obs_view_count = torch::Tensor(),
+                             const torch::Tensor& edge_view_only = torch::Tensor());
 
     /// 回环更新：根据每个关键帧的刚体修正量 ΔT = T_opt * T_prev^{-1} 刚体变换锚定高斯球
     void applyLoopClosureRigidTransform(const std::unordered_map<unsigned long, lightning::SE3>& kf_deltas);
@@ -156,10 +162,37 @@ class GaussianModel {
     double lambda_dssim_;
     bool optimize_depth_;
     double lambda_depth_;
+    double lambda_lidar_depth_ = 0.08;
+    double lambda_distortion_ = 0.005;
+    double lambda_freespace_ = 0.05;
+    double freespace_margin_ = 0.25;
+    double lambda_sh_reg_ = 0.002;
+    double lambda_free_opacity_ = 0.0005;
+    bool use_mip_filter_ = true;
+    double mip_3d_filter_scale_ = 0.15;
+    bool use_abs_grad_ = true;
+    double abs_grad_thresh_ = 0.00048;
+    bool prune_single_view_free_ = true;
+    bool blur_downweight_ = true;
+    int calib_prepass_views_ = 1500;
+    bool mask_sky_ = false;
+    bool mask_dynamic_ = true;
+    double lambda_sky_empty_ = 0.05;
+    int sky_empty_erode_px_ = 2;
+    double max_gaussian_scale_ = 0.80;
+    double max_gaussian_aspect_ = 45.0;
     bool iteration_decay_;
 
     bool apply_exposure_;
     double exposure_lr_;
+    bool use_bilateral_grid_ = false;
+    int bilagrid_x_ = 12;
+    int bilagrid_y_ = 8;
+    int bilagrid_w_ = 8;
+    double bilagrid_lr_ = 0.005;
+    double bilagrid_tv_weight_ = 0.05;
+    double bilagrid_temp_weight_ = 0.05;
+    double bilagrid_id_weight_ = 0.01;
     int skybox_points_num_;
     int skybox_radius_;
 
@@ -191,6 +224,7 @@ class GaussianModel {
     torch::Tensor anchor_bound_;    // [K, 3] 局部三轴偏移限幅 (Planar: [ext_uv, ext_uv, delta_k])
     torch::Tensor anchor_type_;     // [K] int8 (0=Planar, 1=Linear, 2=Volumetric)
     torch::Tensor parent_ndt_idx_;  // [N] int64 (-1=Free, >=0=Anchored)
+    torch::Tensor filter_3d_;       // [N, 1] float32 3D Mip-Splatting smoothing sigma_3D (m)
 
     std::vector<unsigned long> parent_kf_ids_;
 
@@ -220,6 +254,15 @@ class GaussianModel {
 
 void extend(const std::shared_ptr<Dataset>& dataset, std::shared_ptr<GaussianModel>& pc);
 double optimize(const std::shared_ptr<Dataset>& dataset, std::shared_ptr<GaussianModel>& pc);
+struct ExtrinsicCalibResult {
+    Eigen::Vector3d d_omega = Eigen::Vector3d::Zero();
+    Eigen::Vector3d d_trans = Eigen::Vector3d::Zero();
+    double dt_img = 0.0;
+    bool significant = false;
+};
+
+ExtrinsicCalibResult calibrateExtrinsicPrepass(const std::shared_ptr<Dataset>& dataset,
+                                               std::shared_ptr<GaussianModel>& pc, int prepass_views);
 void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr<GaussianModel>& pc, int total_iters,
                         const std::string& save_path = "");
 void evaluateVisualQuality(const std::shared_ptr<Dataset>& dataset, std::shared_ptr<GaussianModel>& pc,

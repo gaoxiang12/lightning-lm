@@ -92,21 +92,38 @@ struct SmoothTrajPoint {
     double dist = 0.0;
 };
 
-std::vector<SmoothTrajPoint> BuildSmoothedTrajectory(const std::vector<Eigen::Vector3d>& raw_pts, int max_points = 2000) {
+std::vector<SmoothTrajPoint> BuildSmoothedTrajectory(const std::vector<Eigen::Vector3d>& raw_pts,
+                                                     int max_points = 2000,
+                                                     const std::vector<Eigen::Vector3d>& raw_fwds = {}) {
     std::vector<SmoothTrajPoint> out;
     if (raw_pts.size() < 2) return out;
+    const bool has_cam_fwds = (raw_fwds.size() == raw_pts.size());
 
-    // 1. Filter near-duplicate stationary points (< 3cm)
+    // 1. Filter near-duplicate stationary points (< 3cm) while keeping camera look vectors aligned
     std::vector<Eigen::Vector3d> clean;
+    std::vector<Eigen::Vector3d> clean_fwds;
     clean.reserve(raw_pts.size());
+    if (has_cam_fwds) clean_fwds.reserve(raw_fwds.size());
     clean.push_back(raw_pts.front());
+    if (has_cam_fwds) {
+        Eigen::Vector3d f0 = raw_fwds.front();
+        clean_fwds.push_back((f0.norm() > 1e-6) ? f0.normalized() : Eigen::Vector3d::UnitX());
+    }
     for (size_t i = 1; i + 1 < raw_pts.size(); ++i) {
         if ((raw_pts[i] - clean.back()).norm() >= 0.03) {
             clean.push_back(raw_pts[i]);
+            if (has_cam_fwds) {
+                Eigen::Vector3d fi = raw_fwds[i];
+                clean_fwds.push_back((fi.norm() > 1e-6) ? fi.normalized() : clean_fwds.back());
+            }
         }
     }
     if ((raw_pts.back() - clean.back()).norm() >= 1e-4) {
         clean.push_back(raw_pts.back());
+        if (has_cam_fwds) {
+            Eigen::Vector3d fl = raw_fwds.back();
+            clean_fwds.push_back((fl.norm() > 1e-6) ? fl.normalized() : clean_fwds.back());
+        }
     }
     if (clean.size() < 2) return out;
 
@@ -121,6 +138,8 @@ std::vector<SmoothTrajPoint> BuildSmoothedTrajectory(const std::vector<Eigen::Ve
     const double ds = std::max(0.25, raw_len / std::max(2, max_points - 1));
     const int n_uni = std::max(2, std::min(max_points, static_cast<int>(std::ceil(raw_len / ds)) + 1));
     std::vector<double> ux_raw(n_uni), uy_raw(n_uni), uz_raw(n_uni);
+    std::vector<Eigen::Vector3d> ufwd_raw;
+    if (has_cam_fwds) ufwd_raw.resize(n_uni, Eigen::Vector3d::UnitX());
     size_t seg_idx = 0;
     for (int i = 0; i < n_uni; ++i) {
         double s = (raw_len * i) / std::max(1, n_uni - 1);
@@ -133,6 +152,11 @@ std::vector<SmoothTrajPoint> BuildSmoothedTrajectory(const std::vector<Eigen::Ve
         ux_raw[i] = p.x();
         uy_raw[i] = p.y();
         uz_raw[i] = p.z();
+        if (has_cam_fwds) {
+            Eigen::Vector3d f = (1.0 - alpha) * clean_fwds[seg_idx] + alpha * clean_fwds[seg_idx + 1];
+            double fn = f.norm();
+            ufwd_raw[i] = (fn > 1e-4) ? (f / fn) : (alpha < 0.5 ? clean_fwds[seg_idx] : clean_fwds[seg_idx + 1]);
+        }
     }
 
     // 3. Gaussian smoothing along arc length (stronger on Z to remove vertical bobbing)
@@ -150,35 +174,52 @@ std::vector<SmoothTrajPoint> BuildSmoothedTrajectory(const std::vector<Eigen::Ve
     const double total_len = cum.back();
     if (total_len < 1e-3) return out;
 
-    // 4. Look-ahead tangent heading + Gaussian smoothing on unit heading vector
+    // 4. Heading & pitch: prefer actual camera optical axis (handles sideways/handheld capture like FAST-LIVO2),
+    //    falling back to look-ahead trajectory tangent when only 3D positions are provided.
     std::vector<double> hx(n_uni, 1.0), hy(n_uni, 0.0), pitch_raw(n_uni, 0.0);
-    const double look_back = std::min(2.0, std::max(0.5, total_len * 0.04));
-    const double look_ahead = std::min(4.5, std::max(1.0, total_len * 0.08));
-    for (int i = 0; i < n_uni; ++i) {
-        double d0 = std::max(0.0, cum[i] - look_back);
-        double d1 = std::min(total_len, cum[i] + look_ahead);
-        int i0 = static_cast<int>(std::lower_bound(cum.begin(), cum.end(), d0) - cum.begin());
-        int i1 = static_cast<int>(std::upper_bound(cum.begin(), cum.end(), d1) - cum.begin()) - 1;
-        i0 = std::clamp(i0, 0, n_uni - 1);
-        i1 = std::clamp(i1, 0, n_uni - 1);
-        if (i1 <= i0) {
-            i0 = std::max(0, i - 1);
-            i1 = std::min(n_uni - 1, i + 1);
+    if (has_cam_fwds) {
+        for (int i = 0; i < n_uni; ++i) {
+            const Eigen::Vector3d& f = ufwd_raw[i];
+            double horiz = std::hypot(f.x(), f.y());
+            if (horiz > 1e-4) {
+                hx[i] = f.x() / horiz;
+                hy[i] = f.y() / horiz;
+            } else if (i > 0) {
+                hx[i] = hx[i - 1];
+                hy[i] = hy[i - 1];
+            }
+            pitch_raw[i] = std::clamp(std::asin(std::clamp(f.z(), -0.95, 0.95)), -0.85, 0.85);
         }
-        Eigen::Vector3d dv(sx[i1] - sx[i0], sy[i1] - sy[i0], sz[i1] - sz[i0]);
-        double horiz = std::hypot(dv.x(), dv.y());
-        if (horiz > 1e-4) {
-            hx[i] = dv.x() / horiz;
-            hy[i] = dv.y() / horiz;
-            pitch_raw[i] = std::clamp(std::atan2(dv.z(), horiz) * 0.35, -0.25, 0.25);
-        } else if (i > 0) {
-            hx[i] = hx[i - 1];
-            hy[i] = hy[i - 1];
-            pitch_raw[i] = pitch_raw[i - 1];
+    } else {
+        const double look_back = std::min(2.0, std::max(0.5, total_len * 0.04));
+        const double look_ahead = std::min(4.5, std::max(1.0, total_len * 0.08));
+        for (int i = 0; i < n_uni; ++i) {
+            double d0 = std::max(0.0, cum[i] - look_back);
+            double d1 = std::min(total_len, cum[i] + look_ahead);
+            int i0 = static_cast<int>(std::lower_bound(cum.begin(), cum.end(), d0) - cum.begin());
+            int i1 = static_cast<int>(std::upper_bound(cum.begin(), cum.end(), d1) - cum.begin()) - 1;
+            i0 = std::clamp(i0, 0, n_uni - 1);
+            i1 = std::clamp(i1, 0, n_uni - 1);
+            if (i1 <= i0) {
+                i0 = std::max(0, i - 1);
+                i1 = std::min(n_uni - 1, i + 1);
+            }
+            Eigen::Vector3d dv(sx[i1] - sx[i0], sy[i1] - sy[i0], sz[i1] - sz[i0]);
+            double horiz = std::hypot(dv.x(), dv.y());
+            if (horiz > 1e-4) {
+                hx[i] = dv.x() / horiz;
+                hy[i] = dv.y() / horiz;
+                pitch_raw[i] = std::clamp(std::atan2(dv.z(), horiz) * 0.35, -0.25, 0.25);
+            } else if (i > 0) {
+                hx[i] = hx[i - 1];
+                hy[i] = hy[i - 1];
+                pitch_raw[i] = pitch_raw[i - 1];
+            }
         }
     }
 
-    const double sigma_dir = std::min(3.5, std::max(0.8, total_len * 0.04));
+    const double sigma_dir = has_cam_fwds ? std::min(2.0, std::max(0.5, total_len * 0.025))
+                                          : std::min(3.5, std::max(0.8, total_len * 0.04));
     const double step_s = total_len / std::max(1, n_uni - 1);
     auto hx_s = GaussianSmooth1D(hx, sigma_dir, step_s);
     auto hy_s = GaussianSmooth1D(hy, sigma_dir, step_s);
@@ -187,7 +228,11 @@ std::vector<SmoothTrajPoint> BuildSmoothedTrajectory(const std::vector<Eigen::Ve
     out.resize(n_uni);
     for (int i = 0; i < n_uni; ++i) {
         out[i].pos = Eigen::Vector3d(sx[i], sy[i], sz[i]);
-        out[i].yaw = std::atan2(hy_s[i], hx_s[i]);
+        if (std::hypot(hx_s[i], hy_s[i]) > 1e-4) {
+            out[i].yaw = std::atan2(hy_s[i], hx_s[i]);
+        } else {
+            out[i].yaw = std::atan2(hy[i], hx[i]);
+        }
         out[i].pitch = pitch_s[i];
         out[i].dist = cum[i];
     }
@@ -630,6 +675,91 @@ struct GSMapping::Impl {
         std::unordered_map<int, bool> is_vis_view;
         for (int vi : vis_view_indices) is_vis_view[vi] = true;
 
+        // 1.5 可选 SAM 3 语义天空 + 行人/动态目标分割（独立子进程批量运行，退出即释放 100% 显存，自动复用磁盘缓存）
+        if (params_.use_sam3_masks) {
+            auto t_sam0 = std::chrono::steady_clock::now();
+            const std::string sam_root = save_path + "/sam3_cache";
+            const std::string frames_dir = sam_root + "/frames";
+            const std::string sky_dir = sam_root + "/sky";
+            const std::string dyn_dir = sam_root + "/dyn";
+            std::filesystem::create_directories(frames_dir);
+            std::filesystem::create_directories(sky_dir);
+            std::filesystem::create_directories(dyn_dir);
+
+            const bool mask_test = params_.sam3_mask_test_views && !params_.stage1_only;
+            int exported_cnt = 0;
+            for (const auto& v : views) {
+                if (!v.is_train && !mask_test) continue;
+                std::string stem = std::filesystem::path(v.image_name).stem().string();
+                std::string fpath = frames_dir + "/" + stem + ".jpg";
+                if (!std::filesystem::exists(fpath)) {
+                    cv::imwrite(fpath, v.image_bgr);
+                }
+                ++exported_cnt;
+            }
+
+            std::ostringstream cmd;
+            cmd << "HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 "
+                << "\"" << params_.sam3_python_bin << "\" "
+                << "\"" << params_.sam3_script_path << "\" "
+                << "--input_dir \"" << frames_dir << "\" "
+                << "--sky_out_dir \"" << sky_dir << "\" "
+                << "--dyn_out_dir \"" << dyn_dir << "\" "
+                << "--weights \"" << params_.sam3_weights_path << "\" "
+                << "--sky_prompts \"" << params_.sam3_sky_prompts << "\" "
+                << "--dyn_prompts \"" << params_.sam3_dyn_prompts << "\" "
+                << "--batch_size " << std::max(1, params_.sam3_batch_size);
+
+            LOG(INFO) << "[GS3D-SAM3] Running batched SAM 3 on " << exported_cnt << " frames (train"
+                      << (mask_test ? "+test" : "-only") << ")...";
+            int ret = std::system(cmd.str().c_str());
+            if (ret != 0) {
+                LOG(WARNING) << "[GS3D-SAM3] SAM 3 worker exited with code " << ret
+                             << ", falling back to heuristic sky mask.";
+            } else {
+                int loaded_sky = 0, loaded_dyn = 0, dyn_hit_frames = 0;
+                double sky_pct_sum = 0.0, dyn_pct_sum = 0.0;
+                for (auto& v : views) {
+                    if (!v.is_train && !mask_test) continue;
+                    std::string stem = std::filesystem::path(v.image_name).stem().string();
+                    std::string sp = sky_dir + "/" + stem + ".png";
+                    std::string dp = dyn_dir + "/" + stem + ".png";
+                    if (std::filesystem::exists(sp)) {
+                        cv::Mat sm = cv::imread(sp, cv::IMREAD_GRAYSCALE);
+                        if (!sm.empty() && sm.rows == v.height && sm.cols == v.width) {
+                            v.sky_mask = sm;
+                            ++loaded_sky;
+                            if (v.is_train) {
+                                sky_pct_sum +=
+                                    static_cast<double>(cv::countNonZero(sm)) / static_cast<double>(sm.rows * sm.cols);
+                            }
+                        }
+                    }
+                    if (std::filesystem::exists(dp)) {
+                        cv::Mat dm = cv::imread(dp, cv::IMREAD_GRAYSCALE);
+                        if (!dm.empty() && dm.rows == v.height && dm.cols == v.width) {
+                            v.dynamic_mask = dm;
+                            ++loaded_dyn;
+                            int nz = cv::countNonZero(dm);
+                            if (v.is_train) {
+                                dyn_pct_sum += static_cast<double>(nz) / static_cast<double>(dm.rows * dm.cols);
+                                if (nz > 0) ++dyn_hit_frames;
+                            }
+                        }
+                    }
+                }
+                auto t_sam1 = std::chrono::steady_clock::now();
+                double dt_sam = std::chrono::duration<double>(t_sam1 - t_sam0).count();
+                LOG(INFO) << "[GS3D-SAM3] Loaded masks in " << std::fixed << std::setprecision(2) << dt_sam
+                          << "s (sky=" << loaded_sky << ", dyn=" << loaded_dyn
+                          << " | train avg sky=" << std::setprecision(1)
+                          << (100.0 * sky_pct_sum / std::max<size_t>(1, train_view_indices.size()))
+                          << "%, avg dyn=" << std::setprecision(2)
+                          << (100.0 * dyn_pct_sum / std::max<size_t>(1, train_view_indices.size())) << "% across "
+                          << dyn_hit_frames << "/" << train_view_indices.size() << " train views)";
+            }
+        }
+
         // 2. 构建 0.5m NDT 锚点并渲染 Planar 硬遮挡深度图 + 融合深度图 + 分类可视化
         NDTAnchorOptions ndt_opt;
         ndt_opt.voxel_size = params_.ndt_voxel_size;
@@ -643,15 +773,106 @@ struct GSMapping::Impl {
         ndt_opt.max_pts_per_volumetric = params_.ndt_max_pts_per_volumetric;
         ndt_opt.completion_patch_size = params_.patch_size;
         ndt_opt.completion_max_depth = params_.ndt_completion_max_depth;
+        ndt_opt.completion_mv_check = params_.ndt_completion_mv_check;
+        ndt_opt.ego_clear_radius = params_.ndt_ego_clear_radius;
+        ndt_opt.ego_clear_z_min = params_.ndt_ego_clear_z_min;
+        ndt_opt.ego_clear_z_max = params_.ndt_ego_clear_z_max;
+
+        std::vector<Eigen::Vector3d> traj_cam_positions;
+        traj_cam_positions.reserve(views.size());
+        for (const auto& v : views) {
+            traj_cam_positions.push_back(v.t_wc);
+        }
 
         NDTAnchorMap ndt_map(ndt_opt);
         auto t_ndt0 = std::chrono::steady_clock::now();
-        ndt_map.BuildFromGlobalCloud(global_cloud);
+        ndt_map.BuildFromGlobalCloud(global_cloud, traj_cam_positions);
         ndt_map.RenderViewsOcclusionAndDepth(views, vis_view_indices);
         auto t_ndt1 = std::chrono::steady_clock::now();
-        LOG(INFO) << "[GS3D-NDT] NDT build + occlusion rendering done in "
-                  << std::chrono::duration<double>(t_ndt1 - t_ndt0).count() << "s (" << train_view_indices.size()
-                  << " train views)";
+        {
+            double sky_sum = 0.0;
+            for (int vi : train_view_indices) {
+                const auto& sm = views[vi].sky_mask;
+                if (!sm.empty()) {
+                    sky_sum += static_cast<double>(cv::countNonZero(sm)) / static_cast<double>(sm.rows * sm.cols);
+                }
+            }
+            LOG(INFO) << "[GS3D-NDT] NDT build + occlusion rendering done in "
+                      << std::chrono::duration<double>(t_ndt1 - t_ndt0).count() << "s (" << train_view_indices.size()
+                      << " train views, avg sky_mask=" << std::fixed << std::setprecision(1)
+                      << (100.0 * sky_sum / std::max<size_t>(1, train_view_indices.size())) << "%)";
+        }
+
+        // 2.5 P0: 2-Pass 外参 + 时标快速预标定（纯 RGB 对齐锁定的 5cm LiDAR NDT 骨架，消除 Stage-1 静态深度图与 RGB 错位打架）
+        if (params_.refine_extrinsic && params_.calib_prepass_views > 0 && !params_.stage1_only &&
+            train_view_indices.size() >= 8) {
+            auto pre_gs = ndt_map.SpawnInitialGaussians(views, /*add_completion_free_gs=*/false);
+            if (!pre_gs.empty()) {
+                auto pre_params = params_;
+                pre_params.depth_completion = false;
+                auto pre_ds = std::make_shared<Dataset>(pre_params);
+                pre_ds->train_cameras_.reserve(train_view_indices.size());
+                for (int vi : train_view_indices) {
+                    const auto& v = views[vi];
+                    cv::Mat image_rgb;
+                    cv::cvtColor(v.image_bgr, image_rgb, cv::COLOR_BGR2RGB);
+                    image_rgb.convertTo(image_rgb, CV_32FC3, 1.0f / 255.0f);
+                    auto cam = std::make_shared<Camera>();
+                    cam->original_image_ = tensor_utils::cvMat2TorchTensor_Float32(image_rgb, torch::kCPU, false);
+                    if (!v.sky_mask.empty()) {
+                        cv::Mat sf;
+                        v.sky_mask.convertTo(sf, CV_32FC1, 1.0 / 255.0);
+                        cam->sky_mask_ = tensor_utils::cvMat2TorchTensor_Float32(sf, torch::kCPU, false);
+                    }
+                    if (!v.dynamic_mask.empty()) {
+                        cv::Mat df;
+                        v.dynamic_mask.convertTo(df, CV_32FC1, 1.0 / 255.0);
+                        cam->dynamic_mask_ = tensor_utils::cvMat2TorchTensor_Float32(df, torch::kCPU, false);
+                    }
+                    cam->setIntrinsic(v.width, v.height, v.fx, v.fy, v.cx, v.cy);
+                    cam->setPose(v.R_wc, v.t_wc);
+                    cam->cam_twist_6d_ = v.cam_twist;
+                    pre_ds->train_cameras_.push_back(std::move(cam));
+                }
+
+                auto pre_pc = std::make_shared<GaussianModel>(params_);
+                pre_pc->skybox_points_num_ = 0;
+                pre_pc->initializeFromNDT(ndt_map, pre_gs);
+                pre_pc->is_init_ = true;
+                pre_pc->trainingSetup();
+
+                auto calib = calibrateExtrinsicPrepass(pre_ds, pre_pc, params_.calib_prepass_views);
+                pre_pc.reset();
+                pre_ds.reset();
+                pre_gs.clear();
+                c10::cuda::CUDACachingAllocator::emptyCache();
+
+                if (calib.significant) {
+                    for (auto& v : views) {
+                        Eigen::Vector3d d_omega = calib.d_omega - calib.dt_img * v.cam_twist.head<3>();
+                        Eigen::Vector3d d_trans = calib.d_trans - calib.dt_img * v.cam_twist.tail<3>();
+                        double ang = d_omega.norm();
+                        Eigen::Matrix3d dR_c = Eigen::Matrix3d::Identity();
+                        if (ang > 1e-8) {
+                            dR_c = Eigen::AngleAxisd(ang, d_omega / ang).toRotationMatrix();
+                        }
+                        Eigen::Matrix3d R_wc_new = v.R_wc * dR_c.transpose();
+                        Eigen::Vector3d t_wc_new = v.t_wc - R_wc_new * d_trans;
+                        v.R_wc = R_wc_new;
+                        v.t_wc = t_wc_new;
+                        if (!params_.use_sam3_masks) {
+                            v.sky_mask.release();
+                        }
+                    }
+                    auto t_re0 = std::chrono::steady_clock::now();
+                    ndt_map.RenderViewsOcclusionAndDepth(views, vis_view_indices);
+                    auto t_re1 = std::chrono::steady_clock::now();
+                    LOG(INFO) << "[GS3D-NDT] Re-projected Stage-1 5cm map_depth & Planar occlusion with calibrated poses in "
+                              << std::fixed << std::setprecision(2)
+                              << std::chrono::duration<double>(t_re1 - t_re0).count() << "s";
+                }
+            }
+        }
 
         // 3. 方案 A 深度补全主流程：
         //    - 若配置了 promptda_engine_path：对全部训练帧运行 PromptDA-Large + 帧级鲁棒米制对齐（12.9ms/帧）
@@ -670,24 +891,39 @@ struct GSMapping::Impl {
                     cv::cvtColor(view.image_bgr, image_rgb, cv::COLOR_BGR2RGB);
                     image_rgb.convertTo(image_rgb, CV_32FC3, 1.0f / 255.0f);
 
+                    // 屏蔽动态行人像素的激光深度，避免行人单帧测距污染 PromptDA 背景深度
+                    auto mask_dyn_depth = [&](const cv::Mat& raw_d) -> cv::Mat {
+                        if (raw_d.empty() || view.dynamic_mask.empty() || view.dynamic_mask.rows != raw_d.rows ||
+                            view.dynamic_mask.cols != raw_d.cols) {
+                            return raw_d;
+                        }
+                        cv::Mat clean_d = raw_d.clone();
+                        clean_d.setTo(0.0f, view.dynamic_mask > 0);
+                        return clean_d;
+                    };
+
                     if (params_.ndt_use_map_depth) {
                         const cv::Mat& pda_input = !view.map_depth.empty() ? view.map_depth : view.sparse_depth;
                         if (!pda_input.empty()) {
-                            view.promptda_map = promptda_completer.complete(image_rgb, pda_input);
+                            view.promptda_map =
+                                promptda_completer.complete(image_rgb, mask_dyn_depth(pda_input), view.sky_mask);
                             pda_cnt++;
                         }
                         if (is_vis_view[vi] && !view.sparse_depth.empty()) {
-                            view.promptda_sparse = promptda_completer.complete(image_rgb, view.sparse_depth);
+                            view.promptda_sparse =
+                                promptda_completer.complete(image_rgb, mask_dyn_depth(view.sparse_depth), view.sky_mask);
                             pda_cnt++;
                         }
                     } else {
                         if (!view.sparse_depth.empty()) {
-                            view.promptda_sparse = promptda_completer.complete(image_rgb, view.sparse_depth);
+                            view.promptda_sparse =
+                                promptda_completer.complete(image_rgb, mask_dyn_depth(view.sparse_depth), view.sky_mask);
                             pda_cnt++;
                         }
                     }
                     if (is_vis_view[vi] && !view.fused_depth.empty()) {
-                        view.promptda_fused = promptda_completer.complete(image_rgb, view.fused_depth);
+                        view.promptda_fused =
+                            promptda_completer.complete(image_rgb, mask_dyn_depth(view.fused_depth), view.sky_mask);
                         pda_cnt++;
                     }
                 }
@@ -755,6 +991,33 @@ struct GSMapping::Impl {
                                            ? v.promptda_sparse
                                            : (!v.planar_depth.empty() ? v.planar_depth : v.sparse_depth));
             cam->original_depth_ = tensor_utils::cvMat2TorchTensor_Float32(sup_depth, torch::kCPU, v.is_train);
+
+            // Tier-1 metric LiDAR depth (5cm global map + Planar NDT, strictly uncontaminated by PromptDA)
+            cv::Mat metric_lidar = !v.fused_depth.empty()
+                                       ? v.fused_depth
+                                       : (!v.map_depth.empty()
+                                              ? v.map_depth
+                                              : (!v.planar_depth.empty() ? v.planar_depth : v.sparse_depth));
+            if (!metric_lidar.empty()) {
+                cam->lidar_depth_ = tensor_utils::cvMat2TorchTensor_Float32(metric_lidar, torch::kCPU, v.is_train);
+            }
+
+            // Outdoor sky mask (1.0=sky, 0.0=scene) for sky-free mapping & Non-Sky FG evaluation
+            cv::Mat sky_u8 = v.sky_mask;
+            if (sky_u8.empty() && params_.mask_sky) {
+                sky_u8 = NDTAnchorMap::EstimateSkyMask(v);
+            }
+            if (!sky_u8.empty()) {
+                cv::Mat sky_f32;
+                sky_u8.convertTo(sky_f32, CV_32FC1, 1.0 / 255.0);
+                cam->sky_mask_ = tensor_utils::cvMat2TorchTensor_Float32(sky_f32, torch::kCPU, v.is_train);
+            }
+            if (!v.dynamic_mask.empty()) {
+                cv::Mat dyn_f32;
+                v.dynamic_mask.convertTo(dyn_f32, CV_32FC1, 1.0 / 255.0);
+                cam->dynamic_mask_ = tensor_utils::cvMat2TorchTensor_Float32(dyn_f32, torch::kCPU, v.is_train);
+            }
+
             cam->image_name_ = v.image_name;
             cam->timestamp_ = v.timestamp;
             cam->setIntrinsic(v.width, v.height, v.fx, v.fy, v.cx, v.cy);
@@ -784,8 +1047,14 @@ struct GSMapping::Impl {
             pa_opt.tv_weight = params_.planar_atlas_tv_weight;
             pa_opt.floater_reg_weight = params_.planar_atlas_floater_reg;
 
+            std::vector<Eigen::Vector3d> train_cam_pos;
+            train_cam_pos.reserve(dataset_->train_cameras_.size());
+            for (const auto& cam : dataset_->train_cameras_) {
+                Eigen::Matrix3d R_wc = cam->R_cw_.transpose();
+                train_cam_pos.push_back(-R_wc * cam->t_cw_);
+            }
             auto atlas = std::make_shared<PlanarAtlas>();
-            if (atlas->BuildFromNDT(ndt_map, pa_opt)) {
+            if (atlas->BuildFromNDT(ndt_map, pa_opt, train_cam_pos)) {
                 atlas->WarmStartAndAutoPunch(dataset_->train_cameras_);
                 std::vector<InitialSubGaussian> filtered_gs;
                 filtered_gs.reserve(init_gs.size());
@@ -941,12 +1210,35 @@ struct GSMapping::Impl {
             int64_t total_dep_cnt = 0;
             for (const auto& snap : stage2_snapshots) {
                 auto render_pkg = render(snap.cam, gaussians_, bg, gaussians_->apply_exposure_, false, 1.0f,
-                                         torch::Tensor(), snap.cam->exposure_3x4_);
+                                         torch::Tensor(), snap.cam->exposure_3x4_, snap.cam->bilateral_grid_);
                 auto r_img = std::get<0>(render_pkg).clamp(0, 1);
                 auto r_dep = std::get<1>(render_pkg);
                 auto gt_gpu = snap.cam->original_image_.cuda().clamp(0, 1);
                 double psnr_val = loss_utils::psnr(r_img, gt_gpu).mean().item<double>();
                 double ssim_val = loss_utils::ssim(r_img, gt_gpu).item<double>();
+                double fg_psnr_val = -1.0;
+                const bool use_fg_eval =
+                    (gaussians_->mask_sky_ && snap.cam->sky_mask_.defined() && snap.cam->sky_mask_.numel() > 0) ||
+                    (gaussians_->mask_dynamic_ && snap.cam->dynamic_mask_.defined() && snap.cam->dynamic_mask_.numel() > 0);
+                if (use_fg_eval) {
+                    auto valid_2d = torch::ones({r_img.size(1), r_img.size(2)},
+                                                torch::TensorOptions().dtype(torch::kBool).device(torch::kCUDA));
+                    if (gaussians_->mask_sky_ && snap.cam->sky_mask_.defined() && snap.cam->sky_mask_.numel() > 0) {
+                        valid_2d = valid_2d & (snap.cam->sky_mask_.cuda().squeeze(0) < 0.5f);
+                    }
+                    if (gaussians_->mask_dynamic_ && snap.cam->dynamic_mask_.defined() &&
+                        snap.cam->dynamic_mask_.numel() > 0) {
+                        valid_2d = valid_2d & (snap.cam->dynamic_mask_.cuda().squeeze(0) < 0.5f);
+                    }
+                    auto fg_m = valid_2d.unsqueeze(0).expand_as(r_img);
+                    auto fg_cnt = fg_m.to(torch::kFloat32).sum().item<double>();
+                    if (fg_cnt > 10.0) {
+                        auto fg_mse = (torch::where(fg_m, (r_img - gt_gpu).pow(2), 0.0f).sum() / fg_cnt)
+                                          .clamp_min(1e-10f)
+                                          .item<double>();
+                        fg_psnr_val = 10.0 * std::log10(1.0 / fg_mse);
+                    }
+                }
 
                 int H = r_img.size(1), W = r_img.size(2);
                 torch::Tensor rgb_u8 =
@@ -1002,8 +1294,13 @@ struct GSMapping::Impl {
                 draw_title(p2, "2. Iter-0 NDT-Anchored Init", "Before optimization");
 
                 std::ostringstream oss;
-                oss << std::fixed << std::setprecision(2) << "PSNR=" << psnr_val << " dB | SSIM="
-                    << std::setprecision(3) << ssim_val;
+                oss << std::fixed << std::setprecision(2);
+                if (fg_psnr_val > 0.0) {
+                    oss << "FG-PSNR=" << fg_psnr_val << " dB (Full=" << psnr_val << ") | SSIM=" << std::setprecision(3)
+                        << ssim_val;
+                } else {
+                    oss << "PSNR=" << psnr_val << " dB | SSIM=" << std::setprecision(3) << ssim_val;
+                }
                 cv::Mat p3 = final_bgr.clone();
                 draw_title(p3, "3. Final Trained Render (" + std::to_string(params_.offline_total_iters) + " iters)",
                            oss.str());
@@ -1043,18 +1340,51 @@ struct GSMapping::Impl {
         LOG(INFO) << "[GS3D-NDT] Saved final NDT-Anchored 3DGS map to " << save_path << "/point_cloud.ply";
 
         if (params_.save_tour_video) {
-            std::vector<Eigen::Vector3d> kf_pts;
-            kf_pts.reserve(all_keyframes.size());
-            for (const auto& kf : all_keyframes) {
-                if (kf) kf_pts.push_back(kf->GetOptPose().translation());
+            // Prefer refined camera positions AND real optical axes (sorted by timestamp) over raw IMU keyframes
+            // so handheld/side-looking datasets (e.g. FAST-LIVO2 Retail_Street) follow the true camera viewing direction.
+            struct TimedCamPose {
+                double ts;
+                Eigen::Vector3d pos;
+                Eigen::Vector3d fwd;
+            };
+            std::vector<TimedCamPose> timed_cams;
+            if (dataset_) {
+                timed_cams.reserve(dataset_->train_cameras_.size() + dataset_->test_cameras_.size());
+                auto push_cam = [&](const std::shared_ptr<Camera>& c) {
+                    if (!c) return;
+                    Eigen::Matrix3d R_wc = c->R_cw_.transpose();
+                    timed_cams.push_back({c->timestamp_, -R_wc * c->t_cw_, R_wc.col(2)});
+                };
+                for (const auto& c : dataset_->train_cameras_) push_cam(c);
+                for (const auto& c : dataset_->test_cameras_) push_cam(c);
             }
-            SaveTourVideo(kf_pts, save_path + "/tour.mp4");
+            std::vector<Eigen::Vector3d> tour_pts;
+            std::vector<Eigen::Vector3d> tour_fwds;
+            if (timed_cams.size() >= 2) {
+                std::sort(timed_cams.begin(), timed_cams.end(),
+                          [](const TimedCamPose& a, const TimedCamPose& b) { return a.ts < b.ts; });
+                tour_pts.reserve(timed_cams.size());
+                tour_fwds.reserve(timed_cams.size());
+                for (const auto& tc : timed_cams) {
+                    tour_pts.push_back(tc.pos);
+                    tour_fwds.push_back(tc.fwd);
+                }
+            } else {
+                tour_pts.reserve(all_keyframes.size());
+                for (const auto& kf : all_keyframes) {
+                    if (kf) tour_pts.push_back(kf->GetOptPose().translation());
+                }
+            }
+            SaveTourVideo(tour_pts, save_path + "/tour.mp4", tour_fwds);
         }
     }
 
-    void SaveTourVideo(const std::vector<Eigen::Vector3d>& raw_traj_pts, const std::string& video_path) {
+    void SaveTourVideo(const std::vector<Eigen::Vector3d>& raw_traj_pts,
+                       const std::string& video_path,
+                       const std::vector<Eigen::Vector3d>& raw_cam_fwds = {}) {
         if (!gaussians_ || !gaussians_->is_init_ || raw_traj_pts.size() < 2) return;
-        auto traj = BuildSmoothedTrajectory(raw_traj_pts, 2000);
+        const bool has_cam_fwds = (raw_cam_fwds.size() == raw_traj_pts.size());
+        auto traj = BuildSmoothedTrajectory(raw_traj_pts, 2000, raw_cam_fwds);
         if (traj.size() < 2) {
             LOG(WARNING) << "[GS3D] Trajectory too short for tour video, skipping.";
             return;
@@ -1105,6 +1435,32 @@ struct GSMapping::Impl {
         auto cam = std::make_shared<Camera>();
         cam->setIntrinsic(W, H, fx, fy, cx, cy);
 
+        // Precompute normalized camera rays for subtle daylight sky compositing in sky-free outdoor mode
+        const bool composite_outdoor_sky = (gaussians_->mask_sky_ && !gaussians_->white_background_);
+        torch::Tensor cam_ray_x, cam_ray_y, cam_ray_z;
+        torch::Tensor sky_horizon_rgb, sky_zenith_rgb;
+        if (composite_outdoor_sky) {
+            auto opts = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+            auto xs = (torch::arange(W, opts) + 0.5f - static_cast<float>(cx)) / static_cast<float>(fx);
+            auto ys = (torch::arange(H, opts) + 0.5f - static_cast<float>(cy)) / static_cast<float>(fy);
+            auto gx = xs.unsqueeze(0).expand({H, W});
+            auto gy = ys.unsqueeze(1).expand({H, W});
+            auto gz = torch::ones({H, W}, opts);
+            auto inv_n = torch::rsqrt(gx * gx + gy * gy + gz * gz);
+            cam_ray_x = (gx * inv_n).contiguous();
+            cam_ray_y = (gy * inv_n).contiguous();
+            cam_ray_z = (gz * inv_n).contiguous();
+            sky_horizon_rgb = torch::tensor({0.84f, 0.89f, 0.94f}, opts).view({3, 1, 1});
+            sky_zenith_rgb = torch::tensor({0.48f, 0.68f, 0.90f}, opts).view({3, 1, 1});
+        }
+
+        // Visual polyline trajectory: sit slightly below camera when height_offset is small so it doesn't slice lens
+        std::vector<SmoothTrajPoint> overlay_traj = traj;
+        const double overlay_drop = std::max(0.0, 0.45 - params_.tour_video_height_offset);
+        if (overlay_drop > 1e-3) {
+            for (auto& pt : overlay_traj) pt.pos.z() -= overlay_drop;
+        }
+
         const double dt = 1.0 / fps;
         const double smooth_lvl = std::clamp(params_.tour_video_smooth, 0.0, 0.95);
         const double speed_scale = std::max(1.0, speed / 4.0);
@@ -1131,16 +1487,17 @@ struct GSMapping::Impl {
             return res;
         };
 
+        const double pitch_bias = has_cam_fwds ? 0.0 : -0.04;
         Eigen::Vector3d cur_pos = traj.front().pos + Eigen::Vector3d(0.0, 0.0, params_.tour_video_height_offset);
         double cur_yaw = traj.front().yaw;
-        double cur_pitch = traj.front().pitch - 0.04;
+        double cur_pitch = std::clamp(traj.front().pitch + pitch_bias, -1.2, 1.2);
 
         for (int f = 0; f < num_frames; ++f) {
             double d = std::min(total_len, static_cast<double>(f) * speed * dt);
             auto target = sample_traj(d);
             Eigen::Vector3d target_pos = target.pos + Eigen::Vector3d(0.0, 0.0, params_.tour_video_height_offset);
             double target_yaw = target.yaw;
-            double target_pitch = std::clamp(target.pitch - 0.04, -1.2, 1.2);
+            double target_pitch = std::clamp(target.pitch + pitch_bias, -1.2, 1.2);
             if (f == 0) {
                 cur_pos = target_pos;
                 cur_yaw = target_yaw;
@@ -1155,6 +1512,17 @@ struct GSMapping::Impl {
             cam->setPose(R_wc, cur_pos);
             auto render_pkg = render(cam, gaussians_, bg, false);
             auto r_img = std::get<0>(render_pkg).clamp(0, 1);
+            if (composite_outdoor_sky) {
+                auto r_T = std::get<2>(render_pkg).squeeze(0).clamp(0.0f, 1.0f);
+                // World ray vertical component sin(elevation) = R_wc(2, :) . ray_cam
+                auto sin_el = static_cast<float>(R_wc(2, 0)) * cam_ray_x +
+                              static_cast<float>(R_wc(2, 1)) * cam_ray_y +
+                              static_cast<float>(R_wc(2, 2)) * cam_ray_z;
+                auto sky_w = ((sin_el + 0.03f) / 0.08f).clamp(0.0f, 1.0f);
+                auto t_el = (sin_el * 1.8f).clamp(0.0f, 1.0f).unsqueeze(0);
+                auto sky_rgb = (1.0f - t_el) * sky_horizon_rgb + t_el * sky_zenith_rgb;
+                r_img = (r_img + (r_T * sky_w).unsqueeze(0) * sky_rgb).clamp(0.0f, 1.0f);
+            }
 
             torch::Tensor rgb_u8 =
                 r_img.to(torch::kCPU).permute({1, 2, 0}).contiguous().mul(255).clamp(0, 255).to(torch::kU8);
@@ -1163,7 +1531,7 @@ struct GSMapping::Impl {
             cv::cvtColor(rgb_mat, bgr_frame, cv::COLOR_RGB2BGR);
 
             if (params_.tour_video_overlay_traj) {
-                Draw3DTrajectoryOverlay(bgr_frame, traj, R_wc, cur_pos, fx, fy, cx, cy, d);
+                Draw3DTrajectoryOverlay(bgr_frame, overlay_traj, R_wc, cur_pos, fx, fy, cx, cy, d);
             }
             if (params_.tour_video_minimap) {
                 DrawBEVMinimapOverlay(bgr_frame, traj, cur_pos, cur_yaw, d);
@@ -1234,11 +1602,17 @@ struct GSMapping::Impl {
 
         if (params_.save_tour_video && dataset_ && dataset_->train_cameras_.size() >= 2) {
             std::vector<Eigen::Vector3d> cam_pts;
+            std::vector<Eigen::Vector3d> cam_fwds;
             cam_pts.reserve(dataset_->train_cameras_.size());
+            cam_fwds.reserve(dataset_->train_cameras_.size());
             for (const auto& c : dataset_->train_cameras_) {
-                if (c) cam_pts.push_back(-c->R_cw_.transpose() * c->t_cw_);
+                if (c) {
+                    Eigen::Matrix3d R_wc = c->R_cw_.transpose();
+                    cam_pts.push_back(-R_wc * c->t_cw_);
+                    cam_fwds.push_back(R_wc.col(2));
+                }
             }
-            SaveTourVideo(cam_pts, save_path + "/tour.mp4");
+            SaveTourVideo(cam_pts, save_path + "/tour.mp4", cam_fwds);
         }
     }
 

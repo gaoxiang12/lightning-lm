@@ -47,7 +47,7 @@ std::function<char*(size_t N)> resizeFunctional(torch::Tensor& t)
     return lambda;
 }
 
-std::tuple<int, int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+std::tuple<int, int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 RasterizeGaussiansCUDA(
     const torch::Tensor& background,
     const torch::Tensor& means3D,
@@ -72,7 +72,10 @@ RasterizeGaussiansCUDA(
     const int degree,
     const torch::Tensor& campos,
     const bool prefiltered,
-    const bool debug, const bool no_color, const bool save_for_backward) 
+    const bool debug, const bool no_color, const bool save_for_backward,
+    const bool use_mip_filter,
+    const torch::Tensor& freespace_cut_depth,
+    const bool track_max_weight) 
 {
     if (means3D.ndimension() != 2 || means3D.size(1) != 3) 
     { 
@@ -95,6 +98,17 @@ RasterizeGaussiansCUDA(
     torch::Tensor out_color = torch::full({NUM_CHAFFELS, H, W}, 0.0, float_opts);
     torch::Tensor out_final_T = torch::full({H, W}, 0.0, float_opts);
     torch::Tensor out_depth = torch::full({H, W}, 0.0, float_opts);
+    torch::Tensor out_distortion = (!no_color && save_for_backward)
+                                       ? torch::zeros({H, W}, float_opts)
+                                       : torch::empty({0}, float_opts);
+    const bool has_fs_cut = (freespace_cut_depth.defined() && freespace_cut_depth.numel() == H * W);
+    torch::Tensor fs_cut_contig = has_fs_cut ? freespace_cut_depth.contiguous() : torch::Tensor();
+    torch::Tensor out_freespace = (!no_color && has_fs_cut)
+                                      ? torch::zeros({H, W}, float_opts)
+                                      : torch::empty({0}, float_opts);
+    torch::Tensor out_max_weight = (!no_color && track_max_weight && P > 0)
+                                       ? torch::zeros({P}, float_opts)
+                                       : torch::empty({0}, float_opts);
     torch::Tensor radii = torch::full({P}, 0, int_opts);
 
     torch::Device device(torch::kCUDA);
@@ -141,13 +155,18 @@ RasterizeGaussiansCUDA(
             out_final_T.contiguous().data<float>(),
             out_depth.contiguous().data<float>(),
             radii.contiguous().data<int>(),
-            debug, no_color, save_for_backward);
+            debug, no_color, save_for_backward,
+            use_mip_filter,
+            has_fs_cut ? fs_cut_contig.data_ptr<float>() : nullptr,
+            (out_distortion.numel() > 0) ? out_distortion.data_ptr<float>() : nullptr,
+            (out_freespace.numel() > 0) ? out_freespace.data_ptr<float>() : nullptr,
+            (out_max_weight.numel() > 0) ? out_max_weight.data_ptr<float>() : nullptr);
             
         rendered = std::get<0>(tup);
         num_buckets = std::get<1>(tup);
     }
 
-    return std::make_tuple(rendered, num_buckets, out_color, out_final_T, out_depth, radii, geomBuffer, binningBuffer, imgBuffer, sampleBuffer);
+    return std::make_tuple(rendered, num_buckets, out_color, out_final_T, out_depth, radii, geomBuffer, binningBuffer, imgBuffer, sampleBuffer, out_distortion, out_freespace, out_max_weight);
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
@@ -182,7 +201,12 @@ RasterizeGaussiansBackwardCUDA(
     const torch::Tensor& sampleBuffer,
     const float lambda_erank,
     const bool debug,
-    const torch::Tensor& dL_dout_final_T_scaled) 
+    const torch::Tensor& dL_dout_final_T_scaled,
+    const torch::Tensor& opacity,
+    const bool use_mip_filter,
+    const torch::Tensor& dL_dout_distortion,
+    const torch::Tensor& dL_dout_freespace,
+    const torch::Tensor& freespace_cut_depth) 
 {
     const int P = means3D.size(0);
     const int H = dL_dout_color.size(1);
@@ -206,7 +230,21 @@ RasterizeGaussiansBackwardCUDA(
     torch::Tensor dL_drotations = torch::zeros({P, 4}, means3D.options());
 
     if(P != 0) 
-    {  
+    {
+        torch::Tensor dL_T_c = (dL_dout_final_T_scaled.defined() && dL_dout_final_T_scaled.numel() > 0)
+                                   ? dL_dout_final_T_scaled.contiguous()
+                                   : torch::Tensor();
+        torch::Tensor dL_dist_c = (dL_dout_distortion.defined() && dL_dout_distortion.numel() == H * W)
+                                      ? dL_dout_distortion.contiguous()
+                                      : torch::Tensor();
+        torch::Tensor dL_fs_c = (dL_dout_freespace.defined() && dL_dout_freespace.numel() == H * W)
+                                    ? dL_dout_freespace.contiguous()
+                                    : torch::Tensor();
+        torch::Tensor fs_cut_c = (freespace_cut_depth.defined() && freespace_cut_depth.numel() == H * W)
+                                     ? freespace_cut_depth.contiguous()
+                                     : torch::Tensor();
+        torch::Tensor op_c = (opacity.defined() && opacity.numel() == P) ? opacity.contiguous() : torch::Tensor();
+
         CudaRasterizer::Rasterizer::backward(P, degree, M, R, B,
             background.contiguous().data<float>(),
             W, H, 
@@ -214,6 +252,7 @@ RasterizeGaussiansBackwardCUDA(
             dc.contiguous().data<float>(),
             sh.contiguous().data<float>(),
             colors.contiguous().data<float>(),
+            op_c.defined() ? op_c.data_ptr<float>() : nullptr,
             scales.data_ptr<float>(),
             scale_modifier,
             rotations.data_ptr<float>(),
@@ -234,9 +273,10 @@ RasterizeGaussiansBackwardCUDA(
             reinterpret_cast<char*>(sampleBuffer.contiguous().data_ptr()),
             dL_dout_color.contiguous().data<float>(),
             dL_dout_depth.contiguous().data<float>(),
-            (dL_dout_final_T_scaled.defined() && dL_dout_final_T_scaled.numel() > 0)
-                ? dL_dout_final_T_scaled.contiguous().data_ptr<float>()
-                : nullptr,
+            dL_T_c.defined() ? dL_T_c.data_ptr<float>() : nullptr,
+            dL_dist_c.defined() ? dL_dist_c.data_ptr<float>() : nullptr,
+            dL_fs_c.defined() ? dL_fs_c.data_ptr<float>() : nullptr,
+            fs_cut_c.defined() ? fs_cut_c.data_ptr<float>() : nullptr,
             dL_dmeans2D.contiguous().data<float>(),
             dL_dconic.contiguous().data<float>(),  
             dL_dopacities.contiguous().data<float>(),
@@ -249,7 +289,8 @@ RasterizeGaussiansBackwardCUDA(
             dL_drotations.contiguous().data<float>(),
             dL_ddepth.contiguous().data<float>(),
             lambda_erank,
-            debug);
+            debug,
+            use_mip_filter);
     }
 
     return std::make_tuple(dL_dmeans2D, dL_dcolors_precomp, dL_dopacities, dL_dmeans3D, dL_dcov3Ds_precomp, dL_ddc, dL_dsh, dL_dscales, dL_drotations);

@@ -76,7 +76,8 @@ __global__ void planarIntersectRaysKernel(
         const float nz = plane_n[3 * p + 2];
 
         const float denom = dwx * nx + dwy * ny + dwz * nz;
-        if (fabsf(denom) < 0.08f) continue;
+        // Support low UGV camera grazing angles on outdoor plazas/roads up to max_depth (e.g. 0.6m / 65m ~= 0.009)
+        if (fabsf(denom) < 0.008f) continue;
 
         const float mx = plane_mu[3 * p + 0];
         const float my = plane_mu[3 * p + 1];
@@ -124,10 +125,10 @@ __global__ void planarIntersectRaysKernel(
         out_depth[pix] = best_depth;
         out_uv[2 * pix + 0] = best_au;
         out_uv[2 * pix + 1] = best_av;
-        const float cos_clamped = fmaxf(best_cos, 0.18f);
+        const float cos_clamped = fmaxf(best_cos, 0.04f);
         const float footprint = best_depth / (fx * best_ts * cos_clamped);
         float wf = fminf(1.0f, fmaxf(0.0f, 1.0f - (footprint - 1.8f) / 3.2f));
-        float wg = fminf(1.0f, fmaxf(0.0f, (best_cos - 0.08f) / 0.14f));
+        float wg = fminf(1.0f, fmaxf(0.0f, (best_cos - 0.02f) / 0.12f));
         out_mip_w[pix] = wf * wg;
     } else {
         out_hit_mask[pix] = 0.0f;

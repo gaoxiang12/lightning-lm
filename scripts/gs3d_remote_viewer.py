@@ -121,56 +121,87 @@ def load_pcd_xyz(pcd_path: Path, max_points: int = 120000, lzf_fn=None) -> np.nd
 
 def load_trajectory(scene_dir: Path, max_points: int = 2000) -> dict:
     """
-    Load mapping trajectory from traj_opt.txt (fallback: traj_lio.txt / gs3d/traj_opt.txt).
-    Supports TUM format (ts x y z qx qy qz qw) or plain XYZ lines.
-    Returns dict with xyz [N,3], cum_dist [N], yaw [N], pitch [N], source, length, points_list.
+    Load camera tour trajectory, preferring refined camera poses + optical axes from gs3d/cameras.json
+    (so handheld/side-looking datasets like FAST-LIVO2 Retail_Street look in the true camera direction),
+    with fallback to traj_opt.txt / traj_lio.txt tangent heading.
     """
-    candidates = [
-        scene_dir / "traj_opt.txt",
-        scene_dir / "traj_lio.txt",
-        scene_dir / "gs3d" / "traj_opt.txt",
-        scene_dir / "gs3d" / "traj_lio.txt",
-    ]
-    traj_path = next((p for p in candidates if p.exists()), None)
     empty = {
         "source": None,
+        "has_cam_fwds": False,
         "count": 0,
         "length": 0.0,
         "xyz": np.zeros((0, 3), dtype=np.float32),
         "cum_dist": np.zeros((0,), dtype=np.float32),
         "points": [],
     }
-    if traj_path is None:
-        return empty
 
     pts = []
-    try:
-        with open(traj_path, "r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                s = line.strip()
-                if not s or s.startswith("#"):
-                    continue
-                parts = s.split()
-                if len(parts) >= 8:
-                    # TUM: ts x y z qx qy qz qw
-                    x, y, z = float(parts[1]), float(parts[2]), float(parts[3])
-                elif len(parts) >= 4:
-                    # ts x y z
-                    x, y, z = float(parts[1]), float(parts[2]), float(parts[3])
-                elif len(parts) == 3:
-                    x, y, z = float(parts[0]), float(parts[1]), float(parts[2])
-                else:
-                    continue
-                if math.isfinite(x) and math.isfinite(y) and math.isfinite(z):
-                    pts.append((x, y, z))
-    except Exception as e:
-        print(f"[Viewer] Failed to read trajectory {traj_path}: {e}")
-        return empty
+    fwds = []
+    source_name = None
+
+    cam_json_candidates = [scene_dir / "gs3d" / "cameras.json", scene_dir / "cameras.json"]
+    cam_json = next((p for p in cam_json_candidates if p.exists()), None)
+    if cam_json is not None:
+        try:
+            with open(cam_json, "r", encoding="utf-8") as f:
+                cams = json.load(f)
+            if isinstance(cams, list) and len(cams) >= 2 and "t_wc" in cams[0] and "R_wc" in cams[0]:
+                cams.sort(key=lambda c: float(c.get("timestamp", 0.0)))
+                for c in cams:
+                    t = c["t_wc"]
+                    R = np.asarray(c["R_wc"], dtype=np.float64).reshape(3, 3)
+                    fwd = R[:, 2]
+                    fn = float(np.linalg.norm(fwd))
+                    if len(t) == 3 and all(math.isfinite(float(v)) for v in t) and fn > 1e-6:
+                        pts.append((float(t[0]), float(t[1]), float(t[2])))
+                        fwds.append(fwd / fn)
+                if len(pts) >= 2:
+                    source_name = cam_json.name
+        except Exception as e:
+            print(f"[Viewer] Failed to read {cam_json}, falling back to traj_opt.txt: {e}")
+            pts.clear()
+            fwds.clear()
+
+    if len(pts) < 2:
+        candidates = [
+            scene_dir / "traj_opt.txt",
+            scene_dir / "traj_lio.txt",
+            scene_dir / "gs3d" / "traj_opt.txt",
+            scene_dir / "gs3d" / "traj_lio.txt",
+        ]
+        traj_path = next((p for p in candidates if p.exists()), None)
+        if traj_path is None:
+            return empty
+        source_name = traj_path.name
+        try:
+            with open(traj_path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    s = line.strip()
+                    if not s or s.startswith("#"):
+                        continue
+                    parts = s.split()
+                    if len(parts) >= 8:
+                        # TUM: ts x y z qx qy qz qw
+                        x, y, z = float(parts[1]), float(parts[2]), float(parts[3])
+                    elif len(parts) >= 4:
+                        # ts x y z
+                        x, y, z = float(parts[1]), float(parts[2]), float(parts[3])
+                    elif len(parts) == 3:
+                        x, y, z = float(parts[0]), float(parts[1]), float(parts[2])
+                    else:
+                        continue
+                    if math.isfinite(x) and math.isfinite(y) and math.isfinite(z):
+                        pts.append((x, y, z))
+        except Exception as e:
+            print(f"[Viewer] Failed to read trajectory {traj_path}: {e}")
+            return empty
 
     if len(pts) < 2:
         return empty
 
+    has_cam_fwds = (len(fwds) == len(pts))
     xyz_raw = np.asarray(pts, dtype=np.float64)
+    fwds_raw = np.asarray(fwds, dtype=np.float64) if has_cam_fwds else None
     # Remove near-duplicate stationary points (< 3cm step) except first/last
     keep = [0]
     for i in range(1, len(xyz_raw) - 1):
@@ -179,6 +210,7 @@ def load_trajectory(scene_dir: Path, max_points: int = 2000) -> dict:
     if keep[-1] != len(xyz_raw) - 1:
         keep.append(len(xyz_raw) - 1)
     xyz_clean = xyz_raw[keep]
+    fwds_clean = fwds_raw[keep] if has_cam_fwds else None
 
     seg_raw = np.linalg.norm(np.diff(xyz_clean, axis=0), axis=1)
     cum_raw = np.concatenate([[0.0], np.cumsum(seg_raw)])
@@ -193,6 +225,13 @@ def load_trajectory(scene_dir: Path, max_points: int = 2000) -> dict:
     xyz_uni = np.column_stack([
         np.interp(s_uni, cum_raw, xyz_clean[:, c]) for c in range(3)
     ])
+    fwds_uni = None
+    if has_cam_fwds:
+        fwds_uni = np.column_stack([
+            np.interp(s_uni, cum_raw, fwds_clean[:, c]) for c in range(3)
+        ])
+        fn = np.linalg.norm(fwds_uni, axis=1, keepdims=True)
+        fwds_uni = np.where(fn > 1e-4, fwds_uni / np.maximum(fn, 1e-6), np.array([1.0, 0.0, 0.0]))
 
     # 2. Gaussian smoothing along arc length (stronger on Z to eliminate gait/handheld vertical bobbing)
     def gaussian_smooth_1d(arr: np.ndarray, sigma_m: float, step_m: float) -> np.ndarray:
@@ -220,38 +259,52 @@ def load_trajectory(scene_dir: Path, max_points: int = 2000) -> dict:
     cum_dist = np.concatenate([[0.0], np.cumsum(seg)])
     total_len = float(cum_dist[-1])
 
-    # 3. Look-ahead tangent heading + Gaussian smoothing on unit heading vector (avoids +/-pi wrap artifacts)
+    # 3. Heading & pitch: prefer real camera optical axis, falling back to look-ahead trajectory tangent
     n = len(xyz)
     ux = np.zeros(n, dtype=np.float64)
     uy = np.zeros(n, dtype=np.float64)
     pitches_raw = np.zeros(n, dtype=np.float64)
-    look_back = min(2.0, max(0.5, total_len * 0.04))
-    look_ahead = min(4.5, max(1.0, total_len * 0.08))
-    for i in range(n):
-        d0 = max(0.0, cum_dist[i] - look_back)
-        d1 = min(total_len, cum_dist[i] + look_ahead)
-        i0 = max(0, min(n - 1, int(np.searchsorted(cum_dist, d0, side="left"))))
-        i1 = max(0, min(n - 1, int(np.searchsorted(cum_dist, d1, side="right")) - 1))
-        if i1 <= i0:
-            i0 = max(0, i - 1)
-            i1 = min(n - 1, i + 1)
-        dv = xyz[i1] - xyz[i0]
-        horiz = math.hypot(dv[0], dv[1])
-        if horiz > 1e-4:
-            ux[i] = dv[0] / horiz
-            uy[i] = dv[1] / horiz
-            pitches_raw[i] = max(-0.25, min(0.25, math.atan2(dv[2], horiz) * 0.35))
-        elif i > 0:
-            ux[i], uy[i], pitches_raw[i] = ux[i - 1], uy[i - 1], pitches_raw[i - 1]
-        else:
-            ux[i], uy[i] = 1.0, 0.0
+    if has_cam_fwds:
+        for i in range(n):
+            f = fwds_uni[i]
+            horiz = math.hypot(f[0], f[1])
+            if horiz > 1e-4:
+                ux[i] = f[0] / horiz
+                uy[i] = f[1] / horiz
+            elif i > 0:
+                ux[i], uy[i] = ux[i - 1], uy[i - 1]
+            else:
+                ux[i], uy[i] = 1.0, 0.0
+            pitches_raw[i] = max(-0.85, min(0.85, math.asin(max(-0.95, min(0.95, float(f[2]))))))
+    else:
+        look_back = min(2.0, max(0.5, total_len * 0.04))
+        look_ahead = min(4.5, max(1.0, total_len * 0.08))
+        for i in range(n):
+            d0 = max(0.0, cum_dist[i] - look_back)
+            d1 = min(total_len, cum_dist[i] + look_ahead)
+            i0 = max(0, min(n - 1, int(np.searchsorted(cum_dist, d0, side="left"))))
+            i1 = max(0, min(n - 1, int(np.searchsorted(cum_dist, d1, side="right")) - 1))
+            if i1 <= i0:
+                i0 = max(0, i - 1)
+                i1 = min(n - 1, i + 1)
+            dv = xyz[i1] - xyz[i0]
+            horiz = math.hypot(dv[0], dv[1])
+            if horiz > 1e-4:
+                ux[i] = dv[0] / horiz
+                uy[i] = dv[1] / horiz
+                pitches_raw[i] = max(-0.25, min(0.25, math.atan2(dv[2], horiz) * 0.35))
+            elif i > 0:
+                ux[i], uy[i], pitches_raw[i] = ux[i - 1], uy[i - 1], pitches_raw[i - 1]
+            else:
+                ux[i], uy[i] = 1.0, 0.0
 
-    sigma_dir = min(3.5, max(0.8, total_len * 0.04))
+    sigma_dir = min(2.0, max(0.5, total_len * 0.025)) if has_cam_fwds else min(3.5, max(0.8, total_len * 0.04))
     step_smooth = total_len / max(1, n - 1)
     ux_s = gaussian_smooth_1d(ux, sigma_dir, step_smooth)
     uy_s = gaussian_smooth_1d(uy, sigma_dir, step_smooth)
     pitches = gaussian_smooth_1d(pitches_raw, sigma_dir * 1.5, step_smooth)
-    yaws = np.arctan2(uy_s, ux_s)
+    h_s = np.hypot(ux_s, uy_s)
+    yaws = np.where(h_s > 1e-4, np.arctan2(uy_s, ux_s), np.arctan2(uy, ux))
 
     points_list = [
         [
@@ -266,7 +319,8 @@ def load_trajectory(scene_dir: Path, max_points: int = 2000) -> dict:
     ]
 
     return {
-        "source": traj_path.name,
+        "source": source_name,
+        "has_cam_fwds": has_cam_fwds,
         "count": n,
         "raw_count": len(pts),
         "length": round(total_len, 2),
@@ -517,6 +571,7 @@ def export_tour_video(engine: "GS3DRenderEngine", out_path: Path,
         pitch = float(p0[4]) * (1.0 - alpha) + float(p1[4]) * alpha
         return pos, yaw, pitch
 
+    pitch_bias = 0.0 if traj_meta.get("has_cam_fwds", False) else -0.04
     cur_pos = None
     cur_yaw = 0.0
     cur_pitch = 0.0
@@ -525,7 +580,7 @@ def export_tour_video(engine: "GS3DRenderEngine", out_path: Path,
             d = min(total_len, f * speed * dt)
             t_pos, t_yaw, t_pitch = sample_traj(d)
             target_pos = np.array([t_pos[0], t_pos[1], t_pos[2] + height_offset], dtype=np.float64)
-            target_pitch = max(-1.2, min(1.2, t_pitch - 0.04))
+            target_pitch = max(-1.2, min(1.2, t_pitch + pitch_bias))
             if f == 0:
                 cur_pos = target_pos.copy()
                 cur_yaw = t_yaw

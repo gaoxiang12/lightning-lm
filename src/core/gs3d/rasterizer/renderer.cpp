@@ -65,9 +65,58 @@ inline torch::Tensor quatMulBroadcast(const torch::Tensor& q1, const torch::Tens
     return torch::stack({qw, qx, qy, qz}, 1);
 }
 
+// Differentiable 3D Bilateral Grid trilinear slicing (Wang et al. 2024):
+//   bilagrid: [12, G_l, G_h, G_w] storing per-vertex 3x4 color affine matrix [A | b]
+//   img_chw:  [3, H, W] rendered RGB in [0, 1]
+//   alpha_hw: [H, W] effective scene opacity (0 on empty transparent sky -> zero bias bleed)
+inline torch::Tensor applyBilateralGrid(const torch::Tensor& img_chw,
+                                        const torch::Tensor& bilagrid,
+                                        const torch::Tensor& alpha_hw) {
+    namespace F = torch::nn::functional;
+    const int64_t H = img_chw.size(1);
+    const int64_t W = img_chw.size(2);
+    auto grid_gpu = (bilagrid.device() == img_chw.device())
+                        ? bilagrid
+                        : bilagrid.to(img_chw.device(), /*non_blocking=*/true);
+
+    // Cache normalized spatial grid coordinates [H, W] per thread/resolution/device
+    thread_local int64_t cached_h = -1, cached_w = -1;
+    thread_local torch::Device cached_dev(torch::kCPU);
+    thread_local torch::Tensor cached_x, cached_y;
+    if (cached_h != H || cached_w != W || cached_dev != img_chw.device() || !cached_x.defined()) {
+        auto opts = torch::TensorOptions().dtype(torch::kFloat32).device(img_chw.device());
+        auto xs = torch::linspace(-1.0f, 1.0f, W, opts).view({1, W}).expand({H, W}).contiguous();
+        auto ys = torch::linspace(-1.0f, 1.0f, H, opts).view({H, 1}).expand({H, W}).contiguous();
+        cached_x = xs;
+        cached_y = ys;
+        cached_h = H;
+        cached_w = W;
+        cached_dev = img_chw.device();
+    }
+
+    // Guidance luminance L in [0, 1] -> z_norm in [-1, 1]
+    auto img_clamped = img_chw.clamp(0.0f, 1.0f);
+    auto lum = 0.299f * img_clamped.select(0, 0) + 0.587f * img_clamped.select(0, 1) +
+               0.114f * img_clamped.select(0, 2);
+    auto z_norm = 2.0f * lum - 1.0f;
+
+    // 5D grid_sample expects coords [N=1, D_out=1, H, W, 3] with (x, y, z) indexing (W_g, H_g, G_l)
+    auto coords = torch::stack({cached_x, cached_y, z_norm}, -1).unsqueeze(0).unsqueeze(0);
+    auto sample_opts = F::GridSampleFuncOptions()
+                           .mode(torch::kBilinear)
+                           .padding_mode(torch::kBorder)
+                           .align_corners(true);
+    auto sliced = F::grid_sample(grid_gpu.unsqueeze(0), coords, sample_opts).view({3, 4, H, W});
+    auto A = sliced.index({torch::indexing::Slice(), torch::indexing::Slice(0, 3),
+                           torch::indexing::Slice(), torch::indexing::Slice()});  // [3, 3, H, W]
+    auto b = sliced.index({torch::indexing::Slice(), 3,
+                           torch::indexing::Slice(), torch::indexing::Slice()});  // [3, H, W]
+    return (A * img_chw.unsqueeze(0)).sum(1) + b * alpha_hw.unsqueeze(0);
+}
+
 }  // namespace
 
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 render(const std::shared_ptr<Camera>& viewpoint_camera,
        std::shared_ptr<GaussianModel> pc,
        torch::Tensor& bg_color,
@@ -75,7 +124,10 @@ render(const std::shared_ptr<Camera>& viewpoint_camera,
        bool no_color,
        float scaling_modifier,
        const torch::Tensor& cam_delta_6d,
-       const torch::Tensor& cam_exposure_3x4)
+       const torch::Tensor& cam_exposure_3x4,
+       const torch::Tensor& cam_bilateral_grid,
+       const torch::Tensor& freespace_cut_depth,
+       bool track_max_weight)
 {
     float tanfovx = std::tan(viewpoint_camera->FoVx_ * 0.5f);  // w / (2 * fx)
     float tanfovy = std::tan(viewpoint_camera->FoVy_ * 0.5f);  // h / (2 * fy)
@@ -99,7 +151,10 @@ render(const std::shared_ptr<Camera>& viewpoint_camera,
         prefiltered,
         debug,
         no_color,
-        pc->lambda_erank_
+        pc->lambda_erank_,
+        pc->use_mip_filter_,
+        freespace_cut_depth,
+        track_max_weight
     );
     GaussianRasterizer rasterizer(raster_settings);
 
@@ -109,8 +164,7 @@ render(const std::shared_ptr<Camera>& viewpoint_camera,
                                   ? torch::zeros(means3D.sizes(), means3D.options().requires_grad(true))
                                   : torch::empty({0}, means3D.options());
     auto means2D = screenspace_points;  // (n, 3)
-    auto opacity = pc->getOpacity();  // (n, 1) 0-1
-    auto scales = pc->getScaling();  // (n, 3) 0-inf
+    auto [scales, opacity] = pc->getScalingAndOpacityWith3DFilter();
     auto rotations = pc->getRotation();  // (n, 4)
 
     // Effective world camera pose (tracks differentiable cam_delta_6d so PlanarAtlas stays locked to 3DGS)
@@ -172,13 +226,18 @@ render(const std::shared_ptr<Camera>& viewpoint_camera,
     auto radii = std::get<1>(rasterizer_result);
     auto rendered_depth = std::get<2>(rasterizer_result);
     auto rendered_final_T = std::get<3>(rasterizer_result);
+    auto rendered_distortion = std::get<4>(rasterizer_result);
+    auto rendered_freespace = std::get<5>(rasterizer_result);
+    auto max_weight = std::get<6>(rasterizer_result);
 
+    torch::Tensor planar_hit_mask;
     if (use_planar) {
         auto hit = pc->planar_atlas_->IntersectRays(
             R_wc_eff, t_wc_eff,
             viewpoint_camera->image_width_, viewpoint_camera->image_height_,
             static_cast<float>(viewpoint_camera->fx_), static_cast<float>(viewpoint_camera->fy_),
             static_cast<float>(viewpoint_camera->cx_), static_cast<float>(viewpoint_camera->cy_));
+        planar_hit_mask = hit.hit_mask;
         if (torch::GradMode::is_enabled()) {
             auto d_fg_hw = rendered_depth.detach().squeeze(0);
             auto T_fg_hw = rendered_final_T.squeeze(0);
@@ -192,19 +251,35 @@ render(const std::shared_ptr<Camera>& viewpoint_camera,
             rendered_image, rendered_depth, rendered_final_T, c_planar, hit);
         rendered_image = c_hyb;
         rendered_depth = d_hyb;
+        // PlanarAtlas surfaces are opaque; zero residual transmittance on hit pixels so downstream sky compositing
+        // and exposure weighting see exact hybrid transmittance.
+        auto T_2d = (rendered_final_T.dim() == 3) ? rendered_final_T.squeeze(0) : rendered_final_T;
+        auto T_hyb = torch::where(planar_hit_mask > 0.5f, torch::zeros_like(T_2d), T_2d);
+        rendered_final_T = (rendered_final_T.dim() == 3) ? T_hyb.unsqueeze(0) : T_hyb;
     }
 
     if (use_trained_exposure && !no_color) {
-        torch::Tensor exp_mat = (cam_exposure_3x4.defined() && cam_exposure_3x4.dim() == 2 &&
-                                 cam_exposure_3x4.size(0) == 3 && cam_exposure_3x4.size(1) == 4)
-                                    ? cam_exposure_3x4
-                                    : pc->exposure_;
-        if (exp_mat.defined() && exp_mat.dim() == 2 && exp_mat.size(0) == 3 && exp_mat.size(1) == 4) {
-            auto E_mat = exp_mat.index({torch::indexing::Slice(), torch::indexing::Slice(0, 3)});
-            auto E_bias = exp_mat.index({torch::indexing::Slice(), torch::indexing::Slice(3, 4)});
-            const int64_t H = rendered_image.size(1);
-            const int64_t W = rendered_image.size(2);
-            rendered_image = (torch::matmul(E_mat, rendered_image.reshape({3, -1})) + E_bias).reshape({3, H, W});
+        auto T_2d = (rendered_final_T.dim() == 3) ? rendered_final_T.squeeze(0) : rendered_final_T;
+        auto alpha_eff = (1.0f - T_2d).detach();
+        if (planar_hit_mask.defined()) {
+            alpha_eff = torch::where(planar_hit_mask > 0.5f, torch::ones_like(alpha_eff), alpha_eff);
+        }
+
+        if (cam_bilateral_grid.defined() && cam_bilateral_grid.dim() == 4 && cam_bilateral_grid.size(0) == 12) {
+            rendered_image = applyBilateralGrid(rendered_image, cam_bilateral_grid, alpha_eff);
+        } else {
+            torch::Tensor exp_mat = (cam_exposure_3x4.defined() && cam_exposure_3x4.dim() == 2 &&
+                                     cam_exposure_3x4.size(0) == 3 && cam_exposure_3x4.size(1) == 4)
+                                        ? cam_exposure_3x4
+                                        : pc->exposure_;
+            if (exp_mat.defined() && exp_mat.dim() == 2 && exp_mat.size(0) == 3 && exp_mat.size(1) == 4) {
+                auto E_mat = exp_mat.index({torch::indexing::Slice(), torch::indexing::Slice(0, 3)});
+                auto E_bias = exp_mat.index({torch::indexing::Slice(), torch::indexing::Slice(3, 4)});
+                const int64_t H = rendered_image.size(1);
+                const int64_t W = rendered_image.size(2);
+                auto bias_term = pc->mask_sky_ ? (E_bias * alpha_eff.reshape({1, -1})) : E_bias;
+                rendered_image = (torch::matmul(E_mat, rendered_image.reshape({3, -1})) + bias_term).reshape({3, H, W});
+            }
         }
     }
 
@@ -214,6 +289,9 @@ render(const std::shared_ptr<Camera>& viewpoint_camera,
         rendered_final_T,
         screenspace_points, 
         radii > 0,          
-        radii
+        radii,
+        rendered_distortion,
+        rendered_freespace,
+        max_weight
     );
 }

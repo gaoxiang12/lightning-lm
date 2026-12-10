@@ -139,6 +139,7 @@ __global__ void computeCov2DCUDA(int P,
 	const float3* means,
 	const int* radii,
 	const float* cov3Ds,
+	const float* opacities,
 	const float focal_x, float focal_y,
 	const float tan_fovx, float tan_fovy,
 	const float limx_neg,
@@ -147,9 +148,11 @@ __global__ void computeCov2DCUDA(int P,
 	const float limy_pos,
 	const float* view_matrix,
 	const float* dL_dconics,
+	float* dL_dopacity,
 	const float* dL_ddepth,
 	float3* dL_dmeans,
-	float* dL_dcov)
+	float* dL_dcov,
+	const bool use_mip_filter)
 {
 	auto idx = cg::this_grid().thread_rank();
 	if (idx >= P || !(radii[idx] > 0)) return;
@@ -197,6 +200,10 @@ __global__ void computeCov2DCUDA(int P,
 
 	glm::mat3 cov2D = glm::transpose(T) * Vrk * T;
 
+	const float a0 = cov2D[0][0];
+	const float b0 = cov2D[0][1];
+	const float c0 = cov2D[1][1];
+	const float det_orig = fmaxf(a0 * c0 - b0 * b0, 0.0f);
 	float a = cov2D[0][0] += 0.3f;
 	float b = cov2D[0][1];
 	float c = cov2D[1][1] += 0.3f;
@@ -210,6 +217,19 @@ __global__ void computeCov2DCUDA(int P,
 		dL_da = denom2inv * (-c * c * dL_dconic.x + 2 * b * c * dL_dconic.y + (denom - a * c) * dL_dconic.z);
 		dL_dc = denom2inv * (-a * a * dL_dconic.z + 2 * a * b * dL_dconic.y + (denom - a * c) * dL_dconic.x);
 		dL_db = denom2inv * 2 * (b * c * dL_dconic.x - (denom + 2 * b * b) * dL_dconic.y + a * b * dL_dconic.z);
+
+		if (use_mip_filter && opacities != nullptr && dL_dopacity != nullptr) {
+			const float comp = (denom > 1e-8f) ? sqrtf(fmaxf(det_orig / denom, 0.0f)) : 0.0f;
+			const float dL_dop_eff = dL_dopacity[idx];
+			dL_dopacity[idx] = dL_dop_eff * comp;
+			if (comp > 1e-3f && det_orig > 1e-8f) {
+				const float dL_dcomp = dL_dop_eff * opacities[idx];
+				const float coeff = (0.3f * dL_dcomp) / (2.0f * comp * denom * denom);
+				dL_da += coeff * (c0 * c + b0 * b0);
+				dL_dc += coeff * (a0 * a + b0 * b0);
+				dL_db += coeff * (-2.0f * b0 * (a0 + c0 + 0.3f));
+			}
+		}
 
 		dL_dcov[6 * idx + 0] = (T[0][0] * T[0][0] * dL_da + T[0][0] * T[1][0] * dL_db + T[1][0] * T[1][0] * dL_dc);
 		dL_dcov[6 * idx + 3] = (T[0][1] * T[0][1] * dL_da + T[0][1] * T[1][1] * dL_db + T[1][1] * T[1][1] * dL_dc);
@@ -386,6 +406,7 @@ PerGaussianRenderCUDA(
 	const uint32_t* __restrict__ per_tile_bucket_offset,
 	const uint32_t* __restrict__ bucket_to_tile,
 	const float* __restrict__ sampled_T, const float* __restrict__ sampled_ar, const float* __restrict__ sampled_ad,
+	const float* __restrict__ sampled_am, const float* __restrict__ sampled_adist,
 	const float* __restrict__ bg_color,
 	const float2* __restrict__ points_xy_image,
 	const float* __restrict__ points_depths,
@@ -395,9 +416,16 @@ PerGaussianRenderCUDA(
 	const uint32_t* __restrict__ max_contrib,
 	const float* __restrict__ pixel_colors,
 	const float* __restrict__ pixel_depth,
+	const float* __restrict__ pixel_final_T,
+	const float* __restrict__ pixel_B_tot,
+	const float* __restrict__ pixel_dist,
+	const float* __restrict__ pixel_freespace,
+	const float* __restrict__ freespace_cut_depth,
 	const float* __restrict__ dL_dpixels,
 	const float* __restrict__ dL_dpix_depth,
 	const float* __restrict__ dL_dpix_T_term,
+	const float* __restrict__ dL_dpix_dist,
+	const float* __restrict__ dL_dpix_freespace,
 	float3* __restrict__ dL_dmean2D,
 	float4* __restrict__ dL_dconic2D,
 	float* __restrict__ dL_dopacity,
@@ -451,6 +479,7 @@ PerGaussianRenderCUDA(
 	// Gradient accumulation variables
 	float Register_dL_dmean2D_x = 0.0f;
 	float Register_dL_dmean2D_y = 0.0f;
+	float Register_dL_dmean2D_abs = 0.0f;
 	float Register_dL_dconic2D_x = 0.0f;
 	float Register_dL_dconic2D_y = 0.0f;
 	float Register_dL_dconic2D_w = 0.0f;
@@ -464,13 +493,21 @@ PerGaussianRenderCUDA(
 	const uint2 pix_min = {tile.x * BLOCK_X, tile.y * BLOCK_Y};
 
 	// values useful for gradient calculation
-	float T;
-	float last_contributor;
-	float ar[C];
-	float dL_dpixel[C];
-	float ad;
-	float dL_dpixel_depth;
+	float T = 0.0f;
+	float last_contributor = 0.0f;
+	float ar[C] = {0.0f};
+	float dL_dpixel[C] = {0.0f};
+	float ad = 0.0f;
+	float dL_dpixel_depth = 0.0f;
 	float dL_dT_term = 0.0f;
+	float am = 0.0f;
+	float adist = 0.0f;
+	float A_tot_p = 0.0f;
+	float B_tot_p = 0.0f;
+	float D_tot_p = 0.0f;
+	float dL_dpix_dist_v = 0.0f;
+	float d_cut_p = 0.0f;
+	float dL_dfs_term = 0.0f;
 	const float ddelx_dx = 0.5 * W;
 	const float ddely_dy = 0.5 * H;
 
@@ -507,7 +544,10 @@ PerGaussianRenderCUDA(
 
 			int shift = i + block.thread_rank();
 			Shared_sampled_ad[block.thread_rank()] = sampled_ad[shift];
-			Shared_pixels_depth[block.thread_rank()] = in_bounds ? pixel_depth[id] : 0.0f;
+			const float d_norm_p = in_bounds ? pixel_depth[id] : 0.0f;
+			const float t_fin_p = (in_bounds && pixel_final_T != nullptr) ? pixel_final_T[id] : 0.0f;
+			// Restore unnormalized D_raw = D_norm * (1 - T_final) to match unnormalized sampled_ad prefix sums
+			Shared_pixels_depth[block.thread_rank()] = d_norm_p * (1.0f - t_fin_p);
 
 			block.sync();
 		}
@@ -526,6 +566,14 @@ PerGaussianRenderCUDA(
 		ad = my_warp.shfl_up(ad, 1);
 		dL_dpixel_depth = my_warp.shfl_up(dL_dpixel_depth, 1);
 		dL_dT_term = my_warp.shfl_up(dL_dT_term, 1);
+		am = my_warp.shfl_up(am, 1);
+		adist = my_warp.shfl_up(adist, 1);
+		A_tot_p = my_warp.shfl_up(A_tot_p, 1);
+		B_tot_p = my_warp.shfl_up(B_tot_p, 1);
+		D_tot_p = my_warp.shfl_up(D_tot_p, 1);
+		dL_dpix_dist_v = my_warp.shfl_up(dL_dpix_dist_v, 1);
+		d_cut_p = my_warp.shfl_up(d_cut_p, 1);
+		dL_dfs_term = my_warp.shfl_up(dL_dfs_term, 1);
 
 		// which pixel index should this thread deal with?
 		int idx = i - my_warp.thread_rank();
@@ -549,8 +597,48 @@ PerGaussianRenderCUDA(
 			{ 
 				dL_dpixel[ch] = dL_dpixels[ch * H * W + pix_id]; 
 			}
-			dL_dpixel_depth = dL_dpix_depth[pix_id];
-			dL_dT_term = (dL_dpix_T_term != nullptr) ? dL_dpix_T_term[pix_id] : 0.0f;
+			const float raw_dL_ddepth = dL_dpix_depth[pix_id];
+			const float base_T_term = (dL_dpix_T_term != nullptr) ? dL_dpix_T_term[pix_id] : 0.0f;
+			const float t_fin = (pixel_final_T != nullptr) ? pixel_final_T[pix_id] : 0.0f;
+			const float alpha_sum = 1.0f - t_fin;
+			const float d_norm = pixel_depth[pix_id];
+			if (alpha_sum > 1e-6f && d_norm > 0.0f) {
+				const float inv_alpha_sum = 1.0f / alpha_sum;
+				// Exact quotient-rule backward for D_norm = D_raw / (1 - T_final):
+				//   dL/dD_raw = (dL/dD_norm) / (1 - T_final)
+				//   dL/dT_final += (dL/dD_norm) * D_norm / (1 - T_final)
+				dL_dpixel_depth = raw_dL_ddepth * inv_alpha_sum;
+				dL_dT_term = base_T_term + raw_dL_ddepth * (d_norm * t_fin * inv_alpha_sum);
+			} else {
+				dL_dpixel_depth = 0.0f;
+				dL_dT_term = base_T_term;
+			}
+			const float raw_dL_ddist = (dL_dpix_dist != nullptr) ? dL_dpix_dist[pix_id] : 0.0f;
+			dL_dpix_dist_v = raw_dL_ddist;
+			if (raw_dL_ddist != 0.0f && sampled_am != nullptr && sampled_adist != nullptr &&
+			    pixel_B_tot != nullptr && pixel_dist != nullptr) {
+				am = sampled_am[global_bucket_idx * BLOCK_SIZE + idx];
+				adist = sampled_adist[global_bucket_idx * BLOCK_SIZE + idx];
+				A_tot_p = alpha_sum;
+				B_tot_p = pixel_B_tot[pix_id];
+				D_tot_p = pixel_dist[pix_id];
+			} else {
+				dL_dpix_dist_v = 0.0f;
+				am = 0.0f;
+				adist = 0.0f;
+				A_tot_p = 0.0f;
+				B_tot_p = 0.0f;
+				D_tot_p = 0.0f;
+			}
+			const float raw_dL_dfs = (dL_dpix_freespace != nullptr) ? dL_dpix_freespace[pix_id] : 0.0f;
+			if (raw_dL_dfs != 0.0f && freespace_cut_depth != nullptr) {
+				d_cut_p = freespace_cut_depth[pix_id];
+				const float fs_occ_p = (pixel_freespace != nullptr) ? pixel_freespace[pix_id] : 0.0f;
+				dL_dfs_term = raw_dL_dfs * (1.0f - fs_occ_p);
+			} else {
+				d_cut_p = 0.0f;
+				dL_dfs_term = 0.0f;
+			}
 		}
 
 		// do work
@@ -586,6 +674,30 @@ PerGaussianRenderCUDA(
 			Register_dL_ddepth += dchannel_dcolor * dL_dchannel;
 			dL_dalpha += ((depth * T) - alpha_inverse * (-ad)) * dL_dchannel;
 			dL_dalpha -= alpha_inverse * dL_dT_term;
+
+			// Exact contract-space depth distortion backward (front-to-back prefix/suffix identity)
+			if (dL_dpix_dist_v != 0.0f) {
+				const float A_prev = 1.0f - T;
+				const float B_prev = am;
+				const float denom_z = 1.0f + fmaxf(depth, 0.0f);
+				const float m_g = depth / denom_z;
+				const float A_next = A_prev + dchannel_dcolor;
+				const float B_next = B_prev + dchannel_dcolor * m_g;
+				const float adist_next = adist + 2.0f * dchannel_dcolor * (m_g * A_prev - B_prev);
+				const float g_w = 2.0f * (m_g * (2.0f * A_prev - A_tot_p) + (B_tot_p - 2.0f * B_prev));
+				const float P_i = 2.0f * adist_next - 2.0f * A_tot_p * B_next + 2.0f * B_tot_p * A_next;
+				const float S_i = 2.0f * D_tot_p - P_i;
+				dL_dalpha += dL_dpix_dist_v * (T * g_w - alpha_inverse * S_i);
+				const float dm_dz = (depth >= 0.0f) ? (1.0f / (denom_z * denom_z)) : 0.0f;
+				const float dD_dm = 2.0f * dchannel_dcolor * (2.0f * A_prev + dchannel_dcolor - A_tot_p);
+				Register_dL_ddepth += dL_dpix_dist_v * dD_dm * dm_dz;
+				am = B_next;
+				adist = adist_next;
+			}
+			// Exact LiDAR free-space carving backward: d(1 - T_cut)/d(alpha_i) = T_cut / (1 - alpha_i) for z_i < d_cut
+			if (d_cut_p > 0.0f && depth < d_cut_p) {
+				dL_dalpha += alpha_inverse * dL_dfs_term;
+			}
 			T *= (1.0f - alpha);
 
 
@@ -602,6 +714,7 @@ PerGaussianRenderCUDA(
 			Register_dL_dmean2D_x += tmp_x;
 			const float tmp_y = dL_dG * dG_ddely * ddely_dy;
 			Register_dL_dmean2D_y += tmp_y;
+			Register_dL_dmean2D_abs += hypotf(tmp_x, tmp_y);
 
 			Register_dL_dconic2D_x += -0.5f * gdx * d.x * dL_dG;
 			Register_dL_dconic2D_y += -0.5f * gdx * d.y * dL_dG;
@@ -614,6 +727,7 @@ PerGaussianRenderCUDA(
 	if (valid_splat) {
 		atomicAdd(&dL_dmean2D[gaussian_idx].x, Register_dL_dmean2D_x);
 		atomicAdd(&dL_dmean2D[gaussian_idx].y, Register_dL_dmean2D_y);
+		atomicAdd(&dL_dmean2D[gaussian_idx].z, Register_dL_dmean2D_abs);
 		atomicAdd(&dL_dconic2D[gaussian_idx].x, Register_dL_dconic2D_x);
 		atomicAdd(&dL_dconic2D[gaussian_idx].y, Register_dL_dconic2D_y);
 		atomicAdd(&dL_dconic2D[gaussian_idx].w, Register_dL_dconic2D_w);
@@ -635,6 +749,7 @@ void BACKWARD::preprocess(
 	const bool* clamped,
 	const glm::vec3* scales,
 	const glm::vec4* rotations,
+	const float* opacities,
 	const float scale_modifier,
 	const float* cov3Ds,
 	const float* viewmatrix,
@@ -648,6 +763,7 @@ void BACKWARD::preprocess(
 	const glm::vec3* campos,
 	const float3* dL_dmean2D,
 	const float* dL_dconic,
+	float* dL_dopacity,
 	glm::vec3* dL_dmean3D,
 	float* dL_dcolor,
 	float* dL_ddepth,
@@ -656,13 +772,15 @@ void BACKWARD::preprocess(
 	float* dL_dsh,
 	glm::vec3* dL_dscale,
 	glm::vec4* dL_drot,
-	const float lambda_erank) 
+	const float lambda_erank,
+	const bool use_mip_filter) 
 {
 	computeCov2DCUDA <<<(P + 255) / 256, 256>>> (
 		P,
 		means3D,
 		radii,
 		cov3Ds,
+		opacities,
 		focal_x,
 		focal_y,
 		tan_fovx,
@@ -673,9 +791,11 @@ void BACKWARD::preprocess(
 	    limy_pos,
 		viewmatrix,
 		dL_dconic,
+		dL_dopacity,
 		dL_ddepth,
 		(float3*)dL_dmean3D,
-		dL_dcov3D);
+		dL_dcov3D,
+		use_mip_filter);
 
 	preprocessCUDA<NUM_CHAFFELS> <<<(P + 255) / 256, 256>>> (
 		P, D, M,
@@ -709,6 +829,7 @@ void BACKWARD::render(
 	const uint32_t* per_bucket_tile_offset,
 	const uint32_t* bucket_to_tile,
 	const float* sampled_T, const float* sampled_ar, const float* sampled_ad,
+	const float* sampled_am, const float* sampled_adist,
 	const float* bg_color,
 	const float2* means2D,
 	const float* depths,
@@ -718,9 +839,16 @@ void BACKWARD::render(
 	const uint32_t* max_contrib,
 	const float* pixel_colors,
 	const float* pixel_depth,
+	const float* pixel_final_T,
+	const float* pixel_B_tot,
+	const float* pixel_dist,
+	const float* pixel_freespace,
+	const float* freespace_cut_depth,
 	const float* dL_dpixels,
 	const float* dL_dpix_depth,
 	const float* dL_dpix_T_term,
+	const float* dL_dpix_dist,
+	const float* dL_dpix_freespace,
 	float3* dL_dmean2D,
 	float4* dL_dconic2D,
 	float* dL_dopacity,
@@ -730,14 +858,13 @@ void BACKWARD::render(
 	if (B <= 0) return;
 	const int THREADS = 32;
 	PerGaussianRenderCUDA<NUM_CHAFFELS> <<<((B * 32) + THREADS - 1) / THREADS, THREADS>>>(
-	// const int THREADS = 64;
-	// PerGaussianRenderCUDA<NUM_CHAFFELS> <<<B, THREADS>>>(
 		ranges,
 		point_list,
 		W, H, B,
 		per_bucket_tile_offset,
 		bucket_to_tile,
 		sampled_T, sampled_ar, sampled_ad,
+		sampled_am, sampled_adist,
 		bg_color,
 		means2D,
 		depths,
@@ -747,9 +874,16 @@ void BACKWARD::render(
 		max_contrib,
 		pixel_colors,
 		pixel_depth,
+		pixel_final_T,
+		pixel_B_tot,
+		pixel_dist,
+		pixel_freespace,
+		freespace_cut_depth,
 		dL_dpixels,
 		dL_dpix_depth,
 		dL_dpix_T_term,
+		dL_dpix_dist,
+		dL_dpix_freespace,
 		dL_dmean2D,
 		dL_dconic2D,
 		dL_dopacity,

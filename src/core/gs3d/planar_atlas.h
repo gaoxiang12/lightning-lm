@@ -24,6 +24,7 @@ struct PlanarAtlasOptions {
     bool include_walls = true;       // false: ground-only super-planes; true: ground + flat walls
     double merge_angle_deg = 6.0;    // BFS neighbor normal angle threshold (deg)
     double merge_dist_m = 0.05;      // BFS neighbor coplanar distance threshold (m)
+    double max_plane_span_m = 28.0;  // max BFS radial span from seed (splits long gently-sloped campus roads cleanly)
     int min_voxels = 12;             // minimum 0.5m NDT voxels per super-plane (>= 3 m^2)
     double max_rms_m = 0.045;        // maximum point-to-plane RMS thickness (m)
     double texel_size = 0.012;       // target physical texel size (m/px)
@@ -102,7 +103,9 @@ class PlanarAtlas {
     PlanarAtlas() = default;
 
     /// Step 1: Merge coplanar 0.5m Planar NDT voxels into Super-Planes & pack single 2D atlas canvas
-    bool BuildFromNDT(const NDTAnchorMap& ndt_map, const PlanarAtlasOptions& opt);
+    /// Optional cam_positions enables trajectory-relative ground classification on hilly/sloped outdoor campuses.
+    bool BuildFromNDT(const NDTAnchorMap& ndt_map, const PlanarAtlasOptions& opt,
+                      const std::vector<Eigen::Vector3d>& cam_positions = {});
 
     /// Step 2: Multi-view back-projection init + fast warm-start + automatic glass/parallax hole-punching
     void WarmStartAndAutoPunch(const std::vector<std::shared_ptr<Camera>>& train_cams);
@@ -128,16 +131,21 @@ class PlanarAtlas {
         const torch::Tensor& c_planar,
         const PlanarHitResult& hit);
 
-    /// Total Variation + SH-1 L2 regularization loss
+    /// Smooth L2 gradient + SH-1 regularization loss (for optional inspection)
     torch::Tensor TvLoss() const;
 
     /// Clamp atlas parameters to physical bounds to keep occluded texels & SH-1 clean
     void ClampParams();
 
-    /// Create optimizer for joint training alongside 3DGS
-    std::shared_ptr<torch::optim::Adam> CreateOptimizer(double lr_scale = 1.0);
+    /// Reset visibility-masked Adam moment buffers (e.g. between Stage-1 warm-start and Stage-2)
+    void ResetOptimizerState();
 
-    /// Decay atlas optimizer LRs by cosine factor in [0.15, 1.0]
+    /// Visibility-masked Adam step (updates ONLY texels with nonzero photometric grad)
+    /// + unconditionally-stable explicit proximal Laplacian smoothing & L2 decay on tex_fine / sh1_atlas
+    void StepMaskedAdam(double lr_mult, bool update_sh1 = true);
+
+    /// Legacy dense Adam helpers (retained for API compatibility)
+    std::shared_ptr<torch::optim::Adam> CreateOptimizer(double lr_scale = 1.0);
     void UpdateOptimizerLR(const std::shared_ptr<torch::optim::Adam>& opt, double lr_mult) const;
 
     /// Save planes.yaml, atlas_albedo.png, atlas_occ.png, atlas_sh1.bin, and planar_mesh.obj/mtl
@@ -183,6 +191,16 @@ class PlanarAtlas {
     torch::Tensor plane_texel_sizes_gpu_; // [M]
     torch::Tensor atlas_occ_u8_gpu_;      // [H_a, W_a] uint8
     torch::Tensor atlas_occ_f32_gpu_;     // [1, 1, H_a, W_a] float32
+
+    // Visibility-masked Adam states for tex_coarse_, tex_fine_, sh1_atlas_
+    struct MaskedAdamState {
+        torch::Tensor m;
+        torch::Tensor v;
+        torch::Tensor step;  // [1, 1, H, W] per-texel update counter
+    };
+    MaskedAdamState opt_coarse_;
+    MaskedAdamState opt_fine_;
+    MaskedAdamState opt_sh1_;
 };
 
 }  // namespace lightning::gs3d

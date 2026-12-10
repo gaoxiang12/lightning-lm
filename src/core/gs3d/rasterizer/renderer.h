@@ -27,7 +27,7 @@
 
 class GaussianModel;
 
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 render(const std::shared_ptr<Camera>& viewpoint_camera,
        std::shared_ptr<GaussianModel> pc,
        torch::Tensor& bg_color,
@@ -35,4 +35,7 @@ render(const std::shared_ptr<Camera>& viewpoint_camera,
        bool no_color = false,
        float scaling_modifier = 1.0,
        const torch::Tensor& cam_delta_6d = torch::Tensor(),
-       const torch::Tensor& cam_exposure_3x4 = torch::Tensor());
+       const torch::Tensor& cam_exposure_3x4 = torch::Tensor(),
+       const torch::Tensor& cam_bilateral_grid = torch::Tensor(),
+       const torch::Tensor& freespace_cut_depth = torch::Tensor(),
+       bool track_max_weight = false);

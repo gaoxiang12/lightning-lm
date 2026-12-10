@@ -72,6 +72,8 @@ struct OfflineView {
     cv::Mat promptda_sparse;     // CV_32FC1 PromptDA 深度补全结果 (输入在线滑窗 sparse_depth)
     cv::Mat promptda_map;        // CV_32FC1 PromptDA 深度补全结果 (输入离线 5cm 全局地图 map_depth)
     cv::Mat promptda_fused;      // CV_32FC1 PromptDA 深度补全结果 (输入 fused_depth 低分稠密 prompt)
+    cv::Mat sky_mask;            // CV_8UC1  天空掩码 (255=天空, 0=真实场景; 优先来自 SAM 3)
+    cv::Mat dynamic_mask;        // CV_8UC1  动态行人/目标掩码 (255=动态目标, 0=静态场景; 来自 SAM 3)
 };
 
 enum class SubGaussianSource : uint8_t {
@@ -119,6 +121,12 @@ struct NDTAnchorOptions {
     // 盲区深度补全采样参数
     int completion_patch_size = 10;
     double completion_max_depth = 35.0;
+    bool completion_mv_check = true;     // 多视角深度一致性与自由空间冲突校验，抑制 PromptDA 浮尘
+
+    // 机器人/自车轨迹走廊自由空间清理（剔除车顶/车身自击点及沿轨迹动态目标残影）
+    double ego_clear_radius = 0.45;  // 水平清理半径 (m), <= 0 关闭
+    double ego_clear_z_min = -0.25;  // 相对相机高度下界 (m)，应保持在地面上方
+    double ego_clear_z_max = 0.70;   // 相对相机高度上界 (m)
 };
 
 struct NDTStats {
@@ -137,8 +145,12 @@ class NDTAnchorMap {
    public:
     explicit NDTAnchorMap(const NDTAnchorOptions& opt = NDTAnchorOptions()) : opt_(opt) {}
 
-    /// Step 1: 从全局点云构建 0.5m NDT 锚点并做 EVD 几何分类
-    void BuildFromGlobalCloud(const CloudPtr& global_cloud);
+    /// Step 1: 从全局点云构建 0.5m NDT 锚点并做 EVD 几何分类（可选按相机轨迹走廊清理自车/动态残影）
+    void BuildFromGlobalCloud(const CloudPtr& global_cloud,
+                              const std::vector<Eigen::Vector3d>& traj_cam_positions = {});
+
+    /// 判断世界系 3D 点是否落入机器人/自车轨迹扫描走廊（非地面自由空间）
+    bool IsInEgoCorridor(const Eigen::Vector3d& p) const;
 
     /// Step 2: 对所有关键帧渲染 Planar 硬遮挡深度图、体素 ID 图与融合深度图
     void RenderViewsOcclusionAndDepth(std::vector<OfflineView>& views,
@@ -169,6 +181,9 @@ class NDTAnchorMap {
 
     static cv::Mat ColorizeDepth(const cv::Mat& depth_f32, float max_depth);
 
+    /// 零依赖几何+光度室外天空掩码估计（无激光回波 + 上半空仰角 + 亮/蓝低纹理 + 顶部连通域，255=天空）
+    static cv::Mat EstimateSkyMask(const OfflineView& view);
+
     const std::vector<NDTAnchor>& Anchors() const { return anchors_; }
     const NDTAnchorOptions& Options() const { return opt_; }
     const NDTStats& Stats() const { return stats_; }
@@ -184,6 +199,12 @@ class NDTAnchorMap {
         }
     };
 
+    struct GridKey2DHash {
+        size_t operator()(const Eigen::Vector2i& k) const noexcept {
+            return (static_cast<size_t>(k.x()) * 73856093u) ^ (static_cast<size_t>(k.y()) * 19349663u);
+        }
+    };
+
     void RasterizePlanarForView(OfflineView& view, bool render_class_vis) const;
     void RasterizeClassVisForView(OfflineView& view) const;
 
@@ -192,6 +213,11 @@ class NDTAnchorMap {
     std::vector<int> planar_anchor_ids_;
     std::vector<int> non_planar_anchor_ids_;
     NDTStats stats_;
+
+    // 轨迹走廊 2D 空间哈希索引（用于 O(1) 剔除自车自击点与走廊伪影）
+    double ego_cell_size_ = 1.0;
+    std::vector<Eigen::Vector3d> ego_traj_pts_;
+    std::unordered_map<Eigen::Vector2i, std::vector<int>, GridKey2DHash> ego_grid_;
 };
 
 }  // namespace lightning::gs3d

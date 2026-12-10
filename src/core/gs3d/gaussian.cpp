@@ -212,10 +212,37 @@ GaussianModel::GaussianModel(const lightning::gs3d::GSParams& prm) {
     lambda_dssim_ = prm.lambda_dssim;
     optimize_depth_ = prm.optimize_depth;
     lambda_depth_ = prm.lambda_depth;
+    lambda_lidar_depth_ = prm.lambda_lidar_depth;
+    lambda_distortion_ = prm.lambda_distortion;
+    lambda_freespace_ = prm.lambda_freespace;
+    freespace_margin_ = prm.freespace_margin;
+    lambda_sh_reg_ = prm.lambda_sh_reg;
+    lambda_free_opacity_ = prm.lambda_free_opacity;
+    use_mip_filter_ = prm.use_mip_filter;
+    mip_3d_filter_scale_ = prm.mip_3d_filter_scale;
+    use_abs_grad_ = prm.use_abs_grad;
+    abs_grad_thresh_ = prm.abs_grad_thresh;
+    prune_single_view_free_ = prm.prune_single_view_free;
+    blur_downweight_ = prm.blur_downweight;
+    calib_prepass_views_ = prm.calib_prepass_views;
+    mask_sky_ = prm.mask_sky;
+    mask_dynamic_ = prm.mask_dynamic;
+    lambda_sky_empty_ = prm.lambda_sky_empty;
+    sky_empty_erode_px_ = std::max(0, prm.sky_empty_erode_px);
+    max_gaussian_scale_ = prm.max_gaussian_scale;
+    max_gaussian_aspect_ = prm.max_gaussian_aspect;
     iteration_decay_ = prm.iteration_decay;
 
     apply_exposure_ = prm.apply_exposure;
     exposure_lr_ = prm.exposure_lr;
+    use_bilateral_grid_ = prm.use_bilateral_grid;
+    bilagrid_x_ = std::max(2, prm.bilagrid_x);
+    bilagrid_y_ = std::max(2, prm.bilagrid_y);
+    bilagrid_w_ = std::max(2, prm.bilagrid_w);
+    bilagrid_lr_ = prm.bilagrid_lr;
+    bilagrid_tv_weight_ = prm.bilagrid_tv_weight;
+    bilagrid_temp_weight_ = prm.bilagrid_temp_weight;
+    bilagrid_id_weight_ = prm.bilagrid_id_weight;
     skybox_points_num_ = prm.skybox_points_num;
     skybox_radius_ = prm.skybox_radius;
 
@@ -266,6 +293,74 @@ torch::Tensor GaussianModel::getFeaturesDc() { return features_dc_; }
 torch::Tensor GaussianModel::getFeaturesRest() { return features_rest_; }
 torch::Tensor GaussianModel::getOpacity() { return torch::sigmoid(opacity_); }
 torch::Tensor GaussianModel::getExposure() { return exposure_; }
+
+std::pair<torch::Tensor, torch::Tensor> GaussianModel::getScalingAndOpacityWith3DFilter() {
+    auto scales = this->getScaling();
+    auto opac = this->getOpacity();
+    if (!use_mip_filter_ || mip_3d_filter_scale_ <= 0.0 || !filter_3d_.defined() ||
+        filter_3d_.size(0) != scales.size(0)) {
+        return {scales, opac};
+    }
+    auto s2 = scales * scales;
+    auto f2 = filter_3d_ * filter_3d_;  // [N, 1]
+    torch::Tensor f2_3;
+    if (ndt_anchored_mode_ && parent_ndt_idx_.defined() && parent_ndt_idx_.numel() == scales.size(0) &&
+        anchor_type_.defined() && anchor_type_.numel() > 0) {
+        auto safe_p = torch::clamp_min(parent_ndt_idx_, 0);
+        auto is_planar = ((parent_ndt_idx_ >= 0) & (anchor_type_.index_select(0, safe_p) == 0)).unsqueeze(1);
+        auto f2_z = torch::where(is_planar, torch::zeros_like(f2), f2);
+        f2_3 = torch::cat({f2, f2, f2_z}, 1);
+    } else {
+        f2_3 = f2.expand_as(s2);
+    }
+    auto scales_filt = torch::sqrt(s2 + f2_3 + 1e-12f);
+    auto ratio = (scales / scales_filt.clamp_min(1e-6f)).prod(1, /*keepdim=*/true);
+    auto opac_filt = (opac * ratio).clamp(1e-6f, 1.0f - 1e-6f);
+    return {scales_filt, opac_filt};
+}
+
+void GaussianModel::compute3DFilter(const std::vector<std::shared_ptr<Camera>>& train_cameras) {
+    torch::NoGradGuard no_grad;
+    const int64_t N = xyz_.size(0);
+    if (!use_mip_filter_ || mip_3d_filter_scale_ <= 0.0 || N == 0 || train_cameras.empty()) {
+        filter_3d_ = torch::Tensor();
+        return;
+    }
+    auto world_xyz = this->getXYZ().detach();  // [N, 3]
+    auto opts = torch::TensorOptions().dtype(torch::kFloat32).device(world_xyz.device());
+    auto max_rate = torch::zeros({N}, opts);
+
+    for (const auto& cam : train_cameras) {
+        if (!cam) continue;
+        // world_view_transform_ is transposed T_cw [4, 4] (row-vector convention: p_cam = p_w @ R_cw^T + t_cw)
+        auto T_row = cam->world_view_transform_;
+        auto R_col = T_row.index({torch::indexing::Slice(0, 3), torch::indexing::Slice(0, 3)});
+        auto t_row = T_row.index({3, torch::indexing::Slice(0, 3)});
+        auto p_cam = torch::matmul(world_xyz, R_col) + t_row.unsqueeze(0);
+        auto z = p_cam.select(1, 2);
+        auto valid_z = (z > 0.2f);
+        auto inv_z = 1.0f / z.clamp_min(0.2f);
+        const float fx = static_cast<float>(cam->fx_);
+        const float fy = static_cast<float>(cam->fy_);
+        const float cx = static_cast<float>(cam->cx_);
+        const float cy = static_cast<float>(cam->cy_);
+        const float W = static_cast<float>(cam->image_width_);
+        const float H = static_cast<float>(cam->image_height_);
+        auto u = fx * p_cam.select(1, 0) * inv_z + cx;
+        auto v = fy * p_cam.select(1, 1) * inv_z + cy;
+        auto in_frustum = valid_z & (u >= -0.15f * W) & (u <= 1.15f * W) & (v >= -0.15f * H) & (v <= 1.15f * H);
+        auto rate = (0.5f * (fx + fy)) * inv_z;
+        max_rate = torch::where(in_frustum, torch::maximum(max_rate, rate), max_rate);
+    }
+
+    const float c3d = static_cast<float>(mip_3d_filter_scale_);
+    auto s_3d = torch::where(max_rate > 1e-3f, (c3d / max_rate.clamp_min(1e-3f)).clamp(0.0f, 0.04f),
+                             torch::zeros_like(max_rate));
+    if (ndt_anchored_mode_ && parent_ndt_idx_.defined() && parent_ndt_idx_.numel() == N) {
+        s_3d = torch::where(parent_ndt_idx_ == -2, torch::zeros_like(s_3d), s_3d);
+    }
+    filter_3d_ = s_3d.unsqueeze(1).contiguous();
+}
 
 torch::Tensor GaussianModel::getCovariance(int scaling_modifier) {
     auto r = this->getRotation();
@@ -614,6 +709,9 @@ void GaussianModel::saveMap(const std::string& result_path) {
     torch::NoGradGuard no_grad;
     torch::Tensor world_xyz = this->getXYZ();
     torch::Tensor world_rot = this->getRotation();
+    auto [eff_scales, eff_opac] = this->getScalingAndOpacityWith3DFilter();
+    torch::Tensor log_eff_scales = torch::log(eff_scales.clamp_min(1e-5f));
+    torch::Tensor logit_eff_opac = general_utils::inverse_sigmoid(eff_opac.clamp(1e-5f, 1.0f - 1e-5f));
 
     torch::Tensor xyz = world_xyz.index({torch::indexing::Slice(skybox_points_num_)}).detach().cpu().contiguous();
     torch::Tensor f_dc = this->features_dc_.index({torch::indexing::Slice(skybox_points_num_)})
@@ -629,8 +727,9 @@ void GaussianModel::saveMap(const std::string& result_path) {
                                .contiguous()
                                .cpu();
     torch::Tensor opacities =
-        this->opacity_.index({torch::indexing::Slice(skybox_points_num_)}).detach().cpu().contiguous();
-    torch::Tensor scale = this->scaling_.index({torch::indexing::Slice(skybox_points_num_)}).detach().cpu().contiguous();
+        logit_eff_opac.index({torch::indexing::Slice(skybox_points_num_)}).detach().cpu().contiguous();
+    torch::Tensor scale =
+        log_eff_scales.index({torch::indexing::Slice(skybox_points_num_)}).detach().cpu().contiguous();
     torch::Tensor rotation =
         world_rot.index({torch::indexing::Slice(skybox_points_num_)}).detach().cpu().contiguous();
 
@@ -762,7 +861,9 @@ void GaussianModel::densificationPostfix(torch::Tensor& new_xyz, torch::Tensor& 
 }
 
 void GaussianModel::densifyAndPruneNDT(const torch::Tensor& avg_grad, float grad_thresh, int64_t max_gaussians,
-                                       float min_opacity, int64_t max_add_per_round) {
+                                       float min_opacity, int64_t max_add_per_round,
+                                       const torch::Tensor& obs_view_count,
+                                       const torch::Tensor& edge_view_only) {
     torch::NoGradGuard no_grad;
     const int64_t N = xyz_.size(0);
     if (N == 0) return;
@@ -922,9 +1023,49 @@ void GaussianModel::densifyAndPruneNDT(const torch::Tensor& avg_grad, float grad
         }
     }
 
-    // 2. Prune dead transparent Gaussians (protect sky dome parent_ndt_idx == -2)
+    // 2. Prune dead transparent Gaussians + oversized/needle floaters (protect sky dome parent_ndt_idx == -2)
     auto opac_val = torch::sigmoid(opacity_.detach()).squeeze(1);
-    auto keep_mask = (opac_val >= min_opacity) | (parent_ndt_idx_ == -2);
+    auto keep_mask = (opac_val >= min_opacity);
+    int64_t scale_pruned_est = 0;
+    if (max_gaussian_scale_ > 0.0) {
+        auto cur_scales = torch::exp(scaling_.detach());
+        auto max_s = std::get<0>(cur_scales.max(1));
+        auto min_s = std::get<0>(cur_scales.min(1)).clamp_min(1e-5f);
+        auto is_free_g = (parent_ndt_idx_ == -1);
+        auto lim_free = static_cast<float>(max_gaussian_scale_);
+        auto lim_anc = static_cast<float>(max_gaussian_scale_ * 0.65);
+        auto max_lim = torch::where(is_free_g, torch::full_like(max_s, lim_free), torch::full_like(max_s, lim_anc));
+        auto scale_ok = (max_s <= max_lim);
+        if (max_gaussian_aspect_ > 0.0 && anchor_type_.defined() && anchor_type_.numel() > 0) {
+            auto safe_p = torch::clamp_min(parent_ndt_idx_, 0);
+            auto is_planar_g = (parent_ndt_idx_ >= 0) & (anchor_type_.index_select(0, safe_p) == 0);
+            // Planar surfels are intentionally thin discs; only prune extreme needles on non-Planar Gaussians
+            auto aspect_ok = is_planar_g | ((max_s / min_s) <= static_cast<float>(max_gaussian_aspect_));
+            scale_ok = scale_ok & aspect_ok;
+        }
+        scale_pruned_est = (keep_mask & (~scale_ok) & (parent_ndt_idx_ != -2)).sum().item<int64_t>();
+        keep_mask = keep_mask & scale_ok;
+    }
+    int64_t mv_pruned_est = 0;
+    if (prune_single_view_free_ && obs_view_count.defined() && obs_view_count.numel() == N) {
+        const int64_t N_cur = xyz_.size(0);
+        torch::Tensor obs_full = obs_view_count;
+        torch::Tensor edge_full = (edge_view_only.defined() && edge_view_only.numel() == N)
+                                      ? edge_view_only
+                                      : torch::zeros({N}, torch::TensorOptions().dtype(torch::kBool).device(xyz_.device()));
+        if (N_cur > N) {
+            auto pad_obs = torch::full({N_cur - N}, 2, obs_full.options());
+            auto pad_edge = torch::zeros({N_cur - N}, edge_full.options());
+            obs_full = torch::cat({obs_full, pad_obs}, 0);
+            edge_full = torch::cat({edge_full, pad_edge}, 0);
+        }
+        // Prune FREE Gaussians that only ever contributed significantly to a SINGLE interior training view
+        // across the entire multi-pass ADC window (classic single-view overfitted floaters).
+        auto single_view_floater = (parent_ndt_idx_ == -1) & (obs_full == 1) & (~edge_full);
+        mv_pruned_est = (keep_mask & single_view_floater).sum().item<int64_t>();
+        keep_mask = keep_mask & (~single_view_floater);
+    }
+    keep_mask = keep_mask | (parent_ndt_idx_ == -2);
     if (planar_atlas_ && planar_atlas_->IsValid()) {
         // Also prune semi-transparent floaters sitting directly on opaque atlas planes
         auto soft_cand = torch::nonzero(keep_mask & (opac_val < 0.04f) & (parent_ndt_idx_ != -2)).squeeze(1);
@@ -957,8 +1098,11 @@ void GaussianModel::densifyAndPruneNDT(const torch::Tensor& avg_grad, float grad
         pruned = 0;
     }
 
-    LOG(INFO) << "[GS3D-NDT] Anchored ADC: +" << added << " split, -" << pruned
-              << " pruned -> total N=" << xyz_.size(0);
+    if (filter_3d_.defined() && filter_3d_.size(0) != xyz_.size(0)) {
+        filter_3d_ = torch::Tensor();  // Refreshed right after ADC by compute3DFilter()
+    }
+    LOG(INFO) << "[GS3D-NDT] Anchored ADC: +" << added << " split, -" << pruned << " pruned (incl. " << scale_pruned_est
+              << " scale/needle, " << mv_pruned_est << " single-view free) -> total N=" << xyz_.size(0);
 }
 
 void extend(const std::shared_ptr<Dataset>& dataset, std::shared_ptr<GaussianModel>& pc) {
@@ -1146,6 +1290,178 @@ double optimize(const std::shared_ptr<Dataset>& dataset, std::shared_ptr<Gaussia
     return updated_num / static_cast<double>(opt_list.size());
 }
 
+namespace {
+
+// Build safe LiDAR free-space carving cutoff depth [H, W] on GPU:
+// excludes sky/dynamic masks and 3x3 depth-discontinuity edges so thin foreground structures are never carved.
+torch::Tensor buildFreespaceCutDepth(const torch::Tensor& lidar_depth, const torch::Tensor& sky_mask,
+                                     const torch::Tensor& dyn_mask, float margin_m) {
+    if (!lidar_depth.defined() || lidar_depth.numel() == 0) return torch::Tensor();
+    torch::NoGradGuard no_grad;
+    namespace F = torch::nn::functional;
+    auto d = (lidar_depth.dim() == 3) ? lidar_depth.squeeze(0) : lidar_depth;  // [H, W]
+    auto d4 = d.unsqueeze(0).unsqueeze(0);                                     // [1, 1, H, W]
+
+    auto valid = (d > 0.5f) & (d < 50.0f);
+    // 3x3 neighborhood max & min (replace invalid <= 0.3 with sentinel so boundary pixels are automatically masked out)
+    auto d_pad = F::pad(d4, F::PadFuncOptions({1, 1, 1, 1}).mode(torch::kReplicate));
+    auto d_max = F::max_pool2d(d_pad, F::MaxPool2dFuncOptions(3).stride(1)).squeeze(0).squeeze(0);
+    auto d_for_min = torch::where(d > 0.3f, d, torch::full_like(d, 0.0f));
+    auto d_min_pad = F::pad((-d_for_min).unsqueeze(0).unsqueeze(0), F::PadFuncOptions({1, 1, 1, 1}).mode(torch::kReplicate));
+    auto d_min = (-F::max_pool2d(d_min_pad, F::MaxPool2dFuncOptions(3).stride(1))).squeeze(0).squeeze(0);
+
+    // Every 3x3 neighbor must be valid (> 0.3) and depth jump within 3x3 must be smooth
+    auto edge_tol = torch::clamp_min(0.06f * d, 0.35f);
+    auto safe = valid & (d_min > 0.3f) & ((d_max - d_min) <= edge_tol);
+    if (sky_mask.defined() && sky_mask.numel() == d.numel()) {
+        auto sm = (sky_mask.dim() == 3) ? sky_mask.squeeze(0) : sky_mask;
+        safe = safe & (sm < 0.5f);
+    }
+    if (dyn_mask.defined() && dyn_mask.numel() == d.numel()) {
+        auto dm = (dyn_mask.dim() == 3) ? dyn_mask.squeeze(0) : dyn_mask;
+        safe = safe & (dm < 0.5f);
+    }
+    auto eff_margin = torch::clamp_min(0.03f * d, margin_m);
+    auto d_cut = torch::clamp_min(d - eff_margin, 0.0f);
+    return torch::where(safe, d_cut, torch::zeros_like(d)).contiguous();
+}
+
+}  // namespace
+
+ExtrinsicCalibResult calibrateExtrinsicPrepass(const std::shared_ptr<Dataset>& dataset,
+                                               std::shared_ptr<GaussianModel>& pc, int prepass_views) {
+    ExtrinsicCalibResult out;
+    const int n_cams = static_cast<int>(dataset->train_cameras_.size());
+    if (n_cams < 4 || prepass_views <= 0 || !pc || pc->xyz_.size(0) == 0) return out;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto gpu_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+    torch::Tensor bg = pc->white_background_ ? torch::ones({3}, gpu_f32) : torch::zeros({3}, gpu_f32);
+
+    const int batch_size = std::clamp(pc->offline_batch_size_, 1, std::max(1, std::min(8, n_cams)));
+    const int target_views = std::max(prepass_views, std::min(n_cams * 4, 2400));
+    const int total_steps = std::max(1, (target_views + batch_size - 1) / batch_size);
+    const double lr_scale = std::sqrt(static_cast<double>(batch_size));
+
+    // Preload camera 6D twists
+    std::vector<float> h_twists(n_cams * 6, 0.0f);
+    for (int i = 0; i < n_cams; ++i) {
+        const auto& tw = dataset->train_cameras_[i]->cam_twist_6d_;
+        for (int k = 0; k < 6; ++k) h_twists[6 * i + k] = static_cast<float>(tw[k]);
+    }
+    torch::Tensor cam_twists_gpu = torch::from_blob(h_twists.data(), {n_cams, 6}, torch::kFloat32).clone().cuda();
+
+    // Global 7-DoF spatio-temporal calibration parameters (6-DoF extrinsic + 1-DoF time offset)
+    // Pure RGB + SSIM + locked NDT anchors (NO static lidar_depth fighting pose convergence!)
+    torch::Tensor ext_delta_6d = torch::zeros({6}, gpu_f32).requires_grad_();
+    torch::Tensor dt_img = torch::zeros({1}, gpu_f32).requires_grad_();
+    torch::optim::Adam ext_opt(std::vector<torch::Tensor>{ext_delta_6d, dt_img}, pc->extrinsic_lr_ * 1.4 * lr_scale);
+
+    const int orig_sh_deg = pc->sh_degree_;
+    pc->sh_degree_ = std::min(1, orig_sh_deg);
+    pc->sparse_optimizer_->param_groups()[0].options().set_lr(pc->position_lr_ * 0.5 * lr_scale);
+    pc->sparse_optimizer_->param_groups()[1].options().set_lr(pc->feature_lr_ * lr_scale);
+    pc->sparse_optimizer_->param_groups()[2].options().set_lr((pc->feature_lr_ / 20.0) * lr_scale);
+    pc->sparse_optimizer_->param_groups()[3].options().set_lr(pc->opacity_lr_ * lr_scale);
+    pc->sparse_optimizer_->param_groups()[4].options().set_lr(pc->scaling_lr_ * 0.5 * lr_scale);
+    pc->sparse_optimizer_->param_groups()[5].options().set_lr(pc->rotation_lr_ * 0.5 * lr_scale);
+
+    const int ext_warmup_views = std::min(std::max(120, n_cams / 2), target_views / 5);
+    const float lambda_dssim = static_cast<float>(pc->lambda_dssim_);
+    const float inv_bs = 1.0f / static_cast<float>(batch_size);
+
+    std::mt19937 gen(123);
+    std::vector<int> queue(n_cams);
+    std::iota(queue.begin(), queue.end(), 0);
+    std::shuffle(queue.begin(), queue.end(), gen);
+    size_t qpos = 0;
+
+    int views_seen = 0;
+    for (int step = 1; step <= total_steps; ++step) {
+        double frac = static_cast<double>(step - 1) / std::max(1, total_steps - 1);
+        ext_opt.param_groups()[0].options().set_lr(pc->extrinsic_lr_ * 1.4 * lr_scale * std::pow(0.15, frac));
+        const bool use_ext = (views_seen >= ext_warmup_views);
+
+        torch::Tensor batch_visible;
+        for (int b = 0; b < batch_size; ++b) {
+            if (qpos >= queue.size()) {
+                std::shuffle(queue.begin(), queue.end(), gen);
+                qpos = 0;
+            }
+            const int cam_idx = queue[qpos++];
+            const auto& cam = dataset->train_cameras_[cam_idx];
+            auto gt_image = cam->original_image_.to(torch::kCUDA, /*non_blocking=*/true);
+
+            torch::Tensor active_delta;
+            if (use_ext) {
+                active_delta = ext_delta_6d - dt_img * cam_twists_gpu.select(0, cam_idx);
+            }
+            auto render_pkg = render(cam, pc, bg, false, false, 1.0f, active_delta);
+            auto rendered_image = std::get<0>(render_pkg);
+            auto visible = std::get<4>(render_pkg);
+
+            // Mask sky & dynamic objects so calibration aligns purely on rigid static structure
+            torch::Tensor ignore_2d;
+            if (pc->mask_sky_ && cam->sky_mask_.defined() && cam->sky_mask_.numel() > 0) {
+                ignore_2d = (cam->sky_mask_.to(torch::kCUDA, true) >= 0.5f);
+            }
+            if (pc->mask_dynamic_ && cam->dynamic_mask_.defined() && cam->dynamic_mask_.numel() > 0) {
+                auto dm = (cam->dynamic_mask_.to(torch::kCUDA, true) >= 0.5f);
+                ignore_2d = ignore_2d.defined() ? (ignore_2d | dm) : dm;
+            }
+            torch::Tensor rgb_pred = rendered_image;
+            if (ignore_2d.defined()) {
+                auto valid3 = (~ignore_2d).unsqueeze(0).expand_as(rendered_image);
+                rgb_pred = torch::where(valid3, rendered_image, gt_image);
+            }
+
+            auto [Ll1_edge, L_grad] = loss_utils::edge_weighted_l1_and_grad_loss(rgb_pred, gt_image, 0.8f);
+            auto r_unsq = rgb_pred.unsqueeze(0);
+            auto g_unsq = gt_image.unsqueeze(0);
+            auto ssim_val = loss_utils::fused_ssim(r_unsq, g_unsq);
+            auto loss = (1.0f - lambda_dssim) * Ll1_edge + lambda_dssim * (1.0f - ssim_val) + 0.05f * L_grad;
+            auto scaled_loss = (batch_size > 1) ? (loss * inv_bs) : loss;
+            scaled_loss.backward();
+
+            batch_visible = batch_visible.defined() ? (batch_visible | visible) : visible;
+            views_seen++;
+        }
+
+        pc->sparse_optimizer_->set_visibility_and_N(batch_visible, pc->xyz_.size(0));
+        pc->sparse_optimizer_->step();
+        pc->sparse_optimizer_->zero_grad(true);
+        if (use_ext) {
+            ext_opt.step();
+            ext_opt.zero_grad(true);
+            torch::NoGradGuard no_grad;
+            ext_delta_6d.index({torch::indexing::Slice(0, 3)}).clamp_(-0.052f, 0.052f);
+            ext_delta_6d.index({torch::indexing::Slice(3, 6)}).clamp_(-0.15f, 0.15f);
+            dt_img.clamp_(-0.08f, 0.08f);
+        }
+    }
+
+    pc->sh_degree_ = orig_sh_deg;
+    {
+        torch::NoGradGuard no_grad;
+        auto d_cpu = ext_delta_6d.detach().cpu();
+        auto acc = d_cpu.accessor<float, 1>();
+        out.d_omega = Eigen::Vector3d(acc[0], acc[1], acc[2]);
+        out.d_trans = Eigen::Vector3d(acc[3], acc[4], acc[5]);
+        out.dt_img = static_cast<double>(dt_img.detach().cpu().item<float>());
+    }
+    const double rot_deg = out.d_omega.norm() * 180.0 / M_PI;
+    const double trans_cm = out.d_trans.norm() * 100.0;
+    const double dt_ms = std::abs(out.dt_img) * 1000.0;
+    out.significant = (rot_deg > 0.05 || trans_cm > 0.5 || dt_ms > 0.8);
+    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    LOG(INFO) << "[GS3D-NDT] Pre-pass 7-DoF calibration (" << views_seen << " views in " << std::fixed
+              << std::setprecision(1) << elapsed << "s): rot=" << std::setprecision(3) << rot_deg << " deg ("
+              << (out.d_omega.transpose() * 180.0 / M_PI) << "), trans=" << trans_cm << " cm ("
+              << (out.d_trans.transpose() * 100.0) << "), dt_img=" << std::setprecision(2) << (out.dt_img * 1000.0)
+              << " ms -> significant=" << (out.significant ? "YES (re-projecting Stage-1)" : "NO");
+    return out;
+}
+
 void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr<GaussianModel>& pc, int total_iters,
                         const std::string& save_path) {
     const int n_cams = static_cast<int>(dataset->train_cameras_.size());
@@ -1171,10 +1487,13 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
     const int actual_target_views = total_steps * batch_size;
     const double lr_scale = std::sqrt(static_cast<double>(batch_size));
 
-    // Preload training images & depths to GPU when total footprint fits within min(8 GiB, 25% free VRAM)
+    // Preload training images, depths & masks to GPU when total footprint fits within min(8 GiB, 25% free VRAM)
     int64_t total_cache_bytes = 0;
     for (const auto& cam : dataset->train_cameras_) {
         total_cache_bytes += cam->original_image_.nbytes() + cam->original_depth_.nbytes();
+        if (cam->lidar_depth_.defined()) total_cache_bytes += cam->lidar_depth_.nbytes();
+        if (cam->sky_mask_.defined()) total_cache_bytes += cam->sky_mask_.nbytes();
+        if (cam->dynamic_mask_.defined()) total_cache_bytes += cam->dynamic_mask_.nbytes();
     }
     int64_t max_gpu_cache_bytes = 8LL * 1024 * 1024 * 1024;
     size_t free_vram = 0, total_vram = 0;
@@ -1184,12 +1503,27 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
     const bool preload_gpu = (total_cache_bytes <= max_gpu_cache_bytes);
     std::vector<torch::Tensor> gpu_images;
     std::vector<torch::Tensor> gpu_depths;
+    std::vector<torch::Tensor> gpu_lidar_depths;
+    std::vector<torch::Tensor> gpu_sky_masks;
+    std::vector<torch::Tensor> gpu_dyn_masks;
     if (preload_gpu) {
         gpu_images.resize(n_cams);
         gpu_depths.resize(n_cams);
+        gpu_lidar_depths.resize(n_cams);
+        gpu_sky_masks.resize(n_cams);
+        gpu_dyn_masks.resize(n_cams);
         for (int i = 0; i < n_cams; ++i) {
             gpu_images[i] = dataset->train_cameras_[i]->original_image_.to(torch::kCUDA, /*non_blocking=*/true);
             gpu_depths[i] = dataset->train_cameras_[i]->original_depth_.to(torch::kCUDA, /*non_blocking=*/true);
+            if (dataset->train_cameras_[i]->lidar_depth_.defined()) {
+                gpu_lidar_depths[i] = dataset->train_cameras_[i]->lidar_depth_.to(torch::kCUDA, /*non_blocking=*/true);
+            }
+            if (dataset->train_cameras_[i]->sky_mask_.defined()) {
+                gpu_sky_masks[i] = dataset->train_cameras_[i]->sky_mask_.to(torch::kCUDA, /*non_blocking=*/true);
+            }
+            if (dataset->train_cameras_[i]->dynamic_mask_.defined()) {
+                gpu_dyn_masks[i] = dataset->train_cameras_[i]->dynamic_mask_.to(torch::kCUDA, /*non_blocking=*/true);
+            }
         }
         LOG(INFO) << "[GS3D-NDT] Preloaded " << n_cams << " training views to GPU ("
                   << (static_cast<double>(total_cache_bytes) / (1024.0 * 1024.0)) << " MB)";
@@ -1200,11 +1534,13 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
     }
 
     // -------------------------------------------------------------------------
-    // 2. Spatial Trajectory Density + Texture/Gradient Prior + Spatial Blocking
+    // 2. Spatial Trajectory Density + Texture/Gradient/Blur Prior + Spatial Blocking
     // -------------------------------------------------------------------------
     std::mt19937 gen(42);
     std::vector<double> view_grads(n_cams, 1.0);
     std::vector<double> view_lumas(n_cams, 0.5);
+    std::vector<double> view_sharpness(n_cams, 1.0);
+    std::vector<double> view_ang_vel(n_cams, 0.0);
     {
         torch::NoGradGuard no_grad;
         for (int i = 0; i < n_cams; ++i) {
@@ -1218,16 +1554,38 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
             double l_val = luma.item<double>();
             view_lumas[i] = l_val;
             view_grads[i] = g_val * std::sqrt(std::max(0.02, l_val));
+
+            // 2nd-order Laplacian sharpness proxy (sensitive to motion blur) + instantaneous angular velocity
+            auto gray = 0.299f * img.select(0, 0) + 0.587f * img.select(0, 1) + 0.114f * img.select(0, 2);
+            auto lap = 4.0f * gray.slice(0, 1, -1).slice(1, 1, -1) - gray.slice(0, 0, -2).slice(1, 1, -1) -
+                       gray.slice(0, 2, gray.size(0)).slice(1, 1, -1) - gray.slice(0, 1, -1).slice(1, 0, -2) -
+                       gray.slice(0, 1, -1).slice(1, 2, gray.size(1));
+            view_sharpness[i] = lap.abs().mean().item<double>();
+            view_ang_vel[i] = dataset->train_cameras_[i]->cam_twist_6d_.head<3>().norm();
         }
     }
     std::vector<double> sorted_grads = view_grads;
     std::sort(sorted_grads.begin(), sorted_grads.end());
     const double med_grad = std::max(1e-6, sorted_grads[n_cams / 2]);
+    std::vector<double> sorted_sharp = view_sharpness;
+    std::sort(sorted_sharp.begin(), sorted_sharp.end());
+    const double med_sharp = std::max(1e-6, sorted_sharp[n_cams / 2]);
     std::vector<double> grad_weights(n_cams, 1.0);
+    std::vector<bool> is_blurry_or_fast(n_cams, false);
+    int blurry_cnt = 0;
     for (int i = 0; i < n_cams; ++i) {
         double lo_w = (view_lumas[i] > 0.15) ? 0.70 : 0.35;
         double hi_w = (view_lumas[i] > 0.15) ? 1.60 : 3.00;
         grad_weights[i] = std::clamp(view_grads[i] / med_grad, lo_w, hi_w);
+        if (pc->blur_downweight_ && (view_sharpness[i] < 0.55 * med_sharp || view_ang_vel[i] > 0.45)) {
+            is_blurry_or_fast[i] = true;
+            grad_weights[i] *= 0.45;
+            blurry_cnt++;
+        }
+    }
+    if (pc->blur_downweight_ && blurry_cnt > 0) {
+        LOG(INFO) << "[GS3D-NDT] Blur/fast-turn guard flagged " << blurry_cnt << "/" << n_cams
+                  << " train views (downweighted & excluded from hard-view boosting).";
     }
 
     // Compute camera world centers & forward directions for spatial density & block partitioning
@@ -1399,7 +1757,12 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
             std::sort(observed_losses.begin(), observed_losses.end());
             const double med_l = std::max(1e-5, observed_losses[observed_losses.size() / 2]);
             for (int i = 0; i < n_cams; ++i) {
-                double l_ratio = (view_ema_loss[i] > 0.0) ? std::clamp(view_ema_loss[i] / med_l, 0.50, 3.00) : 1.0;
+                double raw_ratio = (view_ema_loss[i] > 0.0) ? (view_ema_loss[i] / med_l) : 1.0;
+                // Exclude motion-blurred / fast-turning frames from hard-view boosting, and softly cap extreme outliers
+                // (> 2.4x median loss) so unmasked moving vehicles or blur frames aren't oversampled into floaters.
+                double l_ratio = is_blurry_or_fast[i]
+                                     ? std::clamp(raw_ratio, 0.30, 0.85)
+                                     : ((raw_ratio > 2.40) ? 1.60 : std::clamp(raw_ratio, 0.50, 2.40));
                 active_hard_weights[i] = prior_weights[i] * std::pow(l_ratio, 0.75);
             }
             hard_dist = std::discrete_distribution<int>(active_hard_weights.begin(), active_hard_weights.end());
@@ -1413,6 +1776,13 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
     // -------------------------------------------------------------------------
     const float lambda_dssim = static_cast<float>(pc->lambda_dssim_);
     const float lambda_depth_init = static_cast<float>(pc->lambda_depth_);
+    const float lambda_lidar_init = static_cast<float>(pc->lambda_lidar_depth_);
+    const float lambda_sky_empty = static_cast<float>(pc->lambda_sky_empty_);
+    const float lambda_distortion_init = static_cast<float>(pc->lambda_distortion_);
+    const float lambda_freespace_init = static_cast<float>(pc->lambda_freespace_);
+    const float freespace_margin = static_cast<float>(pc->freespace_margin_);
+    const float lambda_sh_reg = static_cast<float>(pc->lambda_sh_reg_);
+    const float lambda_free_opacity = static_cast<float>(pc->lambda_free_opacity_);
     constexpr float kHuberDelta = 0.25f;
     constexpr float kLambdaFlat = 0.012f;
     constexpr float kBetaEdge = 0.8f;
@@ -1425,7 +1795,7 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
     int next_densify_views = kDensifyStartViews;
     const int64_t kMaxGaussians = static_cast<int64_t>(pc->offline_max_gaussians_);  // <= 0: unlimited
     const int64_t kMaxAddPerRound = (kMaxGaussians > 0) ? 50000 : 0;                 // 0: unlimited per round
-    constexpr float kGradThresh = 0.00017f;
+    const float kGradThresh = pc->use_abs_grad_ ? static_cast<float>(pc->abs_grad_thresh_) : 0.00017f;
     constexpr float kMinOpacity = 0.005f;
 
     const int kExtWarmupViews =
@@ -1466,12 +1836,29 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
         train_timestamps[i] = dataset->train_cameras_[i]->timestamp_;
     }
 
-    // 1. Per-Frame Affine Exposure [M, 3, 4] initialized to [I_3 | 0], regularized to canonical identity
+    // 1. Per-Frame Exposure: either 3D Bilateral Grid [M, 12, G_l, G_h, G_w] or global Affine [M, 3, 4],
+    //    both initialized to exact identity [I_3 | 0] and projected zero-mean for canonical SH albedo.
+    const bool use_bilagrid_mode = (pc->apply_exposure_ && pc->use_bilateral_grid_);
     torch::Tensor per_frame_exp;
     torch::Tensor exp_m, exp_v, exp_step;
+    torch::Tensor per_frame_bilagrid;
+    torch::Tensor eye_bg;
+    torch::Tensor bg_m, bg_v, bg_step;
     torch::Tensor eye_3x4 =
         torch::cat({torch::eye(3, torch::kFloat32), torch::zeros({3, 1}, torch::kFloat32)}, 1).cuda();
-    if (pc->apply_exposure_) {
+    if (use_bilagrid_mode) {
+        const int64_t gl = pc->bilagrid_w_;
+        const int64_t gh = pc->bilagrid_y_;
+        const int64_t gw = pc->bilagrid_x_;
+        eye_bg = eye_3x4.reshape({12, 1, 1, 1}).expand({12, gl, gh, gw}).contiguous();
+        per_frame_bilagrid = eye_bg.unsqueeze(0).repeat({n_cams, 1, 1, 1, 1}).clone().requires_grad_();
+        bg_m = torch::zeros_like(per_frame_bilagrid);
+        bg_v = torch::zeros_like(per_frame_bilagrid);
+        bg_step = torch::zeros({n_cams}, torch::kFloat32).cuda();
+        LOG(INFO) << "[GS3D-NDT] Per-frame 3D Bilateral Grid ENABLED: [" << n_cams << ", 12, " << gl << ", " << gh
+                  << ", " << gw << "] (lr=" << pc->bilagrid_lr_ << ", tv=" << pc->bilagrid_tv_weight_
+                  << ", temp=" << pc->bilagrid_temp_weight_ << ")";
+    } else if (pc->apply_exposure_) {
         per_frame_exp = eye_3x4.unsqueeze(0).repeat({n_cams, 1, 1}).clone().requires_grad_();
         exp_m = torch::zeros_like(per_frame_exp);
         exp_v = torch::zeros_like(per_frame_exp);
@@ -1536,9 +1923,15 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
         return (pc->parent_ndt_idx_ >= 0) & (pc->anchor_type_.index_select(0, safe_idx) == 0);
     };
 
+    // Initialize 3D Mip-Splatting smoothing filter before training loop
+    pc->compute3DFilter(dataset->train_cameras_);
+
     torch::Tensor is_planar = build_planar_mask();
     torch::Tensor grad_accum = torch::zeros({pc->xyz_.size(0)}, torch::kFloat32).cuda();
     torch::Tensor grad_count = torch::zeros({pc->xyz_.size(0)}, torch::kFloat32).cuda();
+    torch::Tensor obs_view_count = torch::zeros({pc->xyz_.size(0)}, torch::kInt32).cuda();
+    torch::Tensor last_obs_cam_id = torch::full({pc->xyz_.size(0)}, -1, torch::kInt32).cuda();
+    torch::Tensor edge_view_seen = torch::zeros({pc->xyz_.size(0)}, torch::kBool).cuda();
 
     // -------------------------------------------------------------------------
     // 4. Built-in Training Curve & Read-Only Val-PSNR Telemetry (zero leakage)
@@ -1587,10 +1980,31 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
             } else if (use_fp_now) {
                 d6 = frame_delta_6d.select(0, idx);
             }
-            torch::Tensor e34 = use_exp_now ? per_frame_exp.select(0, idx) : torch::Tensor();
-            auto r_img = std::get<0>(render(cam, pc, bg, use_exp_now, false, 1.0f, d6, e34)).clamp(0.0f, 1.0f);
+            torch::Tensor e34 = (use_exp_now && !use_bilagrid_mode) ? per_frame_exp.select(0, idx) : torch::Tensor();
+            torch::Tensor bg_g = (use_exp_now && use_bilagrid_mode) ? per_frame_bilagrid.select(0, idx) : torch::Tensor();
+            auto r_img = std::get<0>(render(cam, pc, bg, use_exp_now, false, 1.0f, d6, e34, bg_g)).clamp(0.0f, 1.0f);
             auto gt_c = gt.clamp(0.0f, 1.0f);
-            tr_psnr += loss_utils::psnr(r_img, gt_c).mean().item<double>();
+            const bool use_m_tr =
+                (pc->mask_sky_ && cam->sky_mask_.defined() && cam->sky_mask_.numel() > 0) ||
+                (pc->mask_dynamic_ && cam->dynamic_mask_.defined() && cam->dynamic_mask_.numel() > 0);
+            if (use_m_tr) {
+                auto valid_2d = torch::ones({r_img.size(1), r_img.size(2)},
+                                            torch::TensorOptions().dtype(torch::kBool).device(torch::kCUDA));
+                if (pc->mask_sky_ && cam->sky_mask_.defined() && cam->sky_mask_.numel() > 0) {
+                    auto sm = preload_gpu ? gpu_sky_masks[idx] : cam->sky_mask_.cuda();
+                    valid_2d = valid_2d & (sm < 0.5f);
+                }
+                if (pc->mask_dynamic_ && cam->dynamic_mask_.defined() && cam->dynamic_mask_.numel() > 0) {
+                    auto dm = preload_gpu ? gpu_dyn_masks[idx] : cam->dynamic_mask_.cuda();
+                    valid_2d = valid_2d & (dm < 0.5f);
+                }
+                auto fg_m = valid_2d.unsqueeze(0).expand_as(r_img);
+                auto fg_cnt = fg_m.to(torch::kFloat32).sum().clamp_min(1.0f);
+                auto fg_mse = (torch::where(fg_m, (r_img - gt_c).pow(2), 0.0f).sum() / fg_cnt).clamp_min(1e-10f);
+                tr_psnr += (10.0 * std::log10(1.0 / fg_mse.item<double>()));
+            } else {
+                tr_psnr += loss_utils::psnr(r_img, gt_c).mean().item<double>();
+            }
         }
         if (!eval_train_ids.empty()) tr_psnr /= static_cast<double>(eval_train_ids.size());
 
@@ -1629,11 +2043,34 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
                 d6 = (1.0f - alpha) * frame_delta_6d.select(0, i0) + alpha * frame_delta_6d.select(0, i1);
             }
             torch::Tensor e34;
+            torch::Tensor bg_g;
             if (use_exp_now) {
-                e34 = (1.0f - alpha) * per_frame_exp.select(0, i0) + alpha * per_frame_exp.select(0, i1);
+                if (use_bilagrid_mode) {
+                    bg_g = (1.0f - alpha) * per_frame_bilagrid.select(0, i0) + alpha * per_frame_bilagrid.select(0, i1);
+                } else {
+                    e34 = (1.0f - alpha) * per_frame_exp.select(0, i0) + alpha * per_frame_exp.select(0, i1);
+                }
             }
-            auto r_img = std::get<0>(render(cam, pc, bg, use_exp_now, false, 1.0f, d6, e34)).clamp(0.0f, 1.0f);
-            te_psnr += loss_utils::psnr(r_img, gt).mean().item<double>();
+            auto r_img = std::get<0>(render(cam, pc, bg, use_exp_now, false, 1.0f, d6, e34, bg_g)).clamp(0.0f, 1.0f);
+            const bool use_m_te =
+                (pc->mask_sky_ && cam->sky_mask_.defined() && cam->sky_mask_.numel() > 0) ||
+                (pc->mask_dynamic_ && cam->dynamic_mask_.defined() && cam->dynamic_mask_.numel() > 0);
+            if (use_m_te) {
+                auto valid_2d = torch::ones({r_img.size(1), r_img.size(2)},
+                                            torch::TensorOptions().dtype(torch::kBool).device(torch::kCUDA));
+                if (pc->mask_sky_ && cam->sky_mask_.defined() && cam->sky_mask_.numel() > 0) {
+                    valid_2d = valid_2d & (cam->sky_mask_.cuda() < 0.5f);
+                }
+                if (pc->mask_dynamic_ && cam->dynamic_mask_.defined() && cam->dynamic_mask_.numel() > 0) {
+                    valid_2d = valid_2d & (cam->dynamic_mask_.cuda() < 0.5f);
+                }
+                auto fg_m = valid_2d.unsqueeze(0).expand_as(r_img);
+                auto fg_cnt = fg_m.to(torch::kFloat32).sum().clamp_min(1.0f);
+                auto fg_mse = (torch::where(fg_m, (r_img - gt).pow(2), 0.0f).sum() / fg_cnt).clamp_min(1e-10f);
+                te_psnr += (10.0 * std::log10(1.0 / fg_mse.item<double>()));
+            } else {
+                te_psnr += loss_utils::psnr(r_img, gt).mean().item<double>();
+            }
         }
         if (!eval_test_ids.empty()) te_psnr /= static_cast<double>(eval_test_ids.size());
         return {tr_psnr, te_psnr};
@@ -1643,13 +2080,24 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
     // 5. Main Large-Scale Optimization Loop
     // -------------------------------------------------------------------------
     const int sh_step_views = std::max(800, actual_target_views / 12);
-    std::shared_ptr<torch::optim::Adam> atlas_opt;
     const bool has_planar_atlas = (pc->planar_atlas_ && pc->planar_atlas_->IsValid());
     if (has_planar_atlas) {
-        atlas_opt = pc->planar_atlas_->CreateOptimizer(lr_scale);
-        LOG(INFO) << "[GS3D-NDT] Joint PlanarAtlas optimization ENABLED: " << pc->planar_atlas_->NumPlanes()
-                  << " Super-Planes (" << pc->planar_atlas_->AtlasWidth() << "x" << pc->planar_atlas_->AtlasHeight()
-                  << ", area=" << pc->planar_atlas_->TotalAreaM2() << " m^2)";
+        pc->planar_atlas_->ResetOptimizerState();
+        LOG(INFO) << "[GS3D-NDT] Joint PlanarAtlas optimization ENABLED (visibility-masked Adam): "
+                  << pc->planar_atlas_->NumPlanes() << " Super-Planes (" << pc->planar_atlas_->AtlasWidth() << "x"
+                  << pc->planar_atlas_->AtlasHeight() << ", area=" << pc->planar_atlas_->TotalAreaM2() << " m^2)";
+    }
+    // Per-channel clamp limits for 3D Bilateral Grid [3x4]:
+    // Allow +/-0.22 diagonal gain & +/-0.18 bias for exposure/WB, but strictly cap off-diagonal
+    // cross-channel mixing (R<->G<->B) at +/-0.08 to prevent purple/green hue shifts against PlanarAtlas.
+    torch::Tensor bg_delta_lim;
+    if (use_bilagrid_mode) {
+        const float lim_vals[12] = {0.22f, 0.08f, 0.08f, 0.18f,
+                                    0.08f, 0.22f, 0.08f, 0.18f,
+                                    0.08f, 0.08f, 0.22f, 0.18f};
+        bg_delta_lim = torch::from_blob(const_cast<float*>(lim_vals), {1, 12, 1, 1, 1}, torch::kFloat32)
+                           .clone()
+                           .cuda();
     }
     int views_seen = 0;
     bool ema_init = false;
@@ -1674,12 +2122,13 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
             double cur_ext_lr = pc->extrinsic_lr_ * lr_scale * std::pow(0.1, t);
             ext_opt->param_groups()[0].options().set_lr(cur_ext_lr);
         }
-        if (has_planar_atlas && atlas_opt) {
-            double atlas_lr_mult = (0.15 + 0.85 * 0.5 * (1.0 + std::cos(M_PI * t))) * lr_scale;
-            pc->planar_atlas_->UpdateOptimizerLR(atlas_opt, atlas_lr_mult);
+        double atlas_lr_mult = 0.0;
+        if (has_planar_atlas) {
+            atlas_lr_mult = (0.15 + 0.85 * 0.5 * (1.0 + std::cos(M_PI * t))) * lr_scale;
         }
         const double cur_fp_lr = pc->cam_pose_lr_ * lr_scale * std::pow(0.1, t);
         const double cur_exp_lr = pc->exposure_lr_ * lr_scale * std::pow(0.1, t);
+        const double cur_bg_lr = pc->bilagrid_lr_ * lr_scale * std::pow(0.15, t);
 
         const bool use_ext = (pc->refine_extrinsic_ && views_seen >= kExtWarmupViews);
         const bool use_fp = (pc->refine_cam_poses_ && views_seen >= kFramePoseWarmupViews);
@@ -1731,6 +2180,24 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
                 preload_gpu ? gpu_images[cam_idx] : cam->original_image_.to(torch::kCUDA, /*non_blocking=*/true);
             torch::Tensor gt_depth =
                 preload_gpu ? gpu_depths[cam_idx] : cam->original_depth_.to(torch::kCUDA, /*non_blocking=*/true);
+            torch::Tensor lidar_depth;
+            if (preload_gpu) {
+                lidar_depth = gpu_lidar_depths[cam_idx];
+            } else if (cam->lidar_depth_.defined()) {
+                lidar_depth = cam->lidar_depth_.to(torch::kCUDA, /*non_blocking=*/true);
+            }
+            torch::Tensor sky_mask;
+            if (preload_gpu) {
+                sky_mask = gpu_sky_masks[cam_idx];
+            } else if (cam->sky_mask_.defined()) {
+                sky_mask = cam->sky_mask_.to(torch::kCUDA, /*non_blocking=*/true);
+            }
+            torch::Tensor dyn_mask;
+            if (preload_gpu) {
+                dyn_mask = gpu_dyn_masks[cam_idx];
+            } else if (cam->dynamic_mask_.defined()) {
+                dyn_mask = cam->dynamic_mask_.to(torch::kCUDA, /*non_blocking=*/true);
+            }
 
             // Compose active camera-space 6D pose delta: dxi = ext_delta_6d - dt_img * twist_c + frame_delta
             torch::Tensor active_delta;
@@ -1744,42 +2211,194 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
             }
 
             torch::Tensor active_exp;
+            torch::Tensor active_bg;
             if (use_exp) {
-                active_exp = per_frame_exp.select(0, cam_idx);
+                if (use_bilagrid_mode) {
+                    active_bg = per_frame_bilagrid.select(0, cam_idx);
+                } else {
+                    active_exp = per_frame_exp.select(0, cam_idx);
+                }
             }
 
-            auto render_pkg = render(cam, pc, bg, use_exp, false, 1.0f, active_delta, active_exp);
+            torch::Tensor fs_cut_depth;
+            const bool use_freespace_now =
+                (pc->optimize_depth_ && lambda_freespace_init > 0.0f && views_seen >= kExtWarmupViews &&
+                 lidar_depth.defined() && lidar_depth.numel() > 0);
+            if (use_freespace_now) {
+                fs_cut_depth = buildFreespaceCutDepth(lidar_depth, sky_mask, dyn_mask, freespace_margin);
+            }
+            const bool track_mv = (track_adc && pc->prune_single_view_free_);
+
+            auto render_pkg =
+                render(cam, pc, bg, use_exp, false, 1.0f, active_delta, active_exp, active_bg, fs_cut_depth, track_mv);
             auto rendered_image = std::get<0>(render_pkg);
-            auto rendered_depth = std::get<1>(render_pkg);
+            auto rendered_depth_raw = std::get<1>(render_pkg);
+            auto rendered_depth =
+                (rendered_depth_raw.dim() == 3) ? rendered_depth_raw.squeeze(0) : rendered_depth_raw;
+            auto rendered_T_raw = std::get<2>(render_pkg);
+            auto rendered_T = (rendered_T_raw.dim() == 3) ? rendered_T_raw.squeeze(0) : rendered_T_raw;
             auto screenspace_pts = std::get<3>(render_pkg);
             auto visible = std::get<4>(render_pkg);
+            auto rendered_distortion = std::get<6>(render_pkg);
+            auto rendered_freespace = std::get<7>(render_pkg);
+            auto view_max_weight = std::get<8>(render_pkg);
             if (track_adc && screenspace_pts.requires_grad() && !screenspace_pts.is_leaf()) {
                 screenspace_pts.retain_grad();
             }
+            if (track_mv && view_max_weight.defined() && view_max_weight.numel() == obs_view_count.size(0)) {
+                torch::NoGradGuard no_grad;
+                auto hit = (view_max_weight > 0.04f);
+                auto new_v = hit & (last_obs_cam_id != cam_idx);
+                obs_view_count.add_(new_v.to(torch::kInt32));
+                last_obs_cam_id = torch::where(hit, torch::full_like(last_obs_cam_id, cam_idx), last_obs_cam_id);
+                if (cam_idx == 0 || cam_idx == n_cams - 1) {
+                    edge_view_seen = edge_view_seen | hit;
+                }
+            }
 
-            // Edge-weighted L1 + 1-pixel discrete gradient consistency + Fused-SSIM
-            auto [Ll1_edge, L_grad] = loss_utils::edge_weighted_l1_and_grad_loss(rendered_image, gt_image, kBetaEdge);
-            auto rendered_unsq = rendered_image.unsqueeze(0);
+            // Sky-free + pedestrian-free supervision (decoupled from 11x11 Fused-SSIM to prevent roofline darkening):
+            //   1. Foreground photometric loss (Ll1_edge + 11x11 Fused-SSIM + L_grad):
+            //      Mask BOTH sky_bool and dyn_bool with detached gt_image so 11x11 SSIM and edge-weighted L1 never
+            //      see an artificial black cliff along bright building rooflines or treetops (which otherwise darkens
+            //      a 5px foreground silhouette band).
+            //   2. Dedicated per-pixel Sky-Black + Sky-Empty loss strictly on eroded interior sky (pure_sky_eroded):
+            //      - Per-pixel L1(rendered_image, 0) crushes any colorful/purple/white SH floaters in the sky;
+            //      - Per-pixel (1 - rendered_T) physically prunes floater opacity to 0 rather than painting black blobs;
+            //      - Zero 11x11 spatial cross-bleed into foreground rooftops/foliage, and ZERO penalty on pedestrians.
+            const bool has_sky_tensor = (sky_mask.defined() && sky_mask.numel() == rendered_depth.numel());
+            const bool has_dyn_tensor = (dyn_mask.defined() && dyn_mask.numel() == rendered_depth.numel());
+            torch::Tensor sky_bool;
+            torch::Tensor dyn_bool;
+            torch::Tensor pure_sky;
+            torch::Tensor pure_sky_eroded;
+            torch::Tensor ignore_rgb_2d;
+            if (has_sky_tensor) sky_bool = (sky_mask >= 0.5f);
+            if (has_dyn_tensor) dyn_bool = (dyn_mask >= 0.5f);
+
+            if (pc->mask_sky_ && has_sky_tensor) {
+                ignore_rgb_2d = sky_bool;
+                pure_sky = has_dyn_tensor ? (sky_bool & (~dyn_bool)) : sky_bool;
+                pure_sky_eroded = pure_sky;
+                const int erode_r = pc->sky_empty_erode_px_;
+                if (erode_r > 0) {
+                    namespace F = torch::nn::functional;
+                    auto neg = (1.0f - pure_sky.to(torch::kFloat32)).unsqueeze(0).unsqueeze(0);
+                    auto padded = F::pad(neg, F::PadFuncOptions({erode_r, erode_r, erode_r, erode_r})
+                                                  .mode(torch::kReplicate));
+                    auto dilated_fg = F::max_pool2d(padded, F::MaxPool2dFuncOptions(2 * erode_r + 1).stride(1));
+                    pure_sky_eroded = ((1.0f - dilated_fg).squeeze(0).squeeze(0) > 0.5f);
+                }
+            }
+            if (pc->mask_dynamic_ && has_dyn_tensor) {
+                ignore_rgb_2d = ignore_rgb_2d.defined() ? (ignore_rgb_2d | dyn_bool) : dyn_bool;
+            }
+
+            torch::Tensor rgb_pred = rendered_image;
+            if (ignore_rgb_2d.defined()) {
+                auto valid_mask_3 = (~ignore_rgb_2d).unsqueeze(0).expand_as(rendered_image);
+                // Replace masked sky/pedestrian pixels with detached GT so 11x11 Fused-SSIM has clean borders & 0 grad
+                rgb_pred = torch::where(valid_mask_3, rendered_image, gt_image);
+            }
+
+            // Edge-weighted L1 + 1-pixel discrete gradient consistency + Fused-SSIM (strictly on static foreground)
+            auto [Ll1_edge, L_grad] = loss_utils::edge_weighted_l1_and_grad_loss(rgb_pred, gt_image, kBetaEdge);
+            auto rendered_unsq = rgb_pred.unsqueeze(0);
             auto gt_unsq = gt_image.unsqueeze(0);
             auto ssim_val = loss_utils::fused_ssim(rendered_unsq, gt_unsq);
             auto rgb_loss = (1.0f - lambda_dssim) * Ll1_edge + lambda_dssim * (1.0f - ssim_val) + kLambdaGrad * L_grad;
             auto loss = rgb_loss;
 
-            float dep_scalar = 0.0f;
-            if (pc->optimize_depth_) {
-                float cur_lambda_depth = (t < 0.6) ? lambda_depth_init : (lambda_depth_init * 0.25f);
-                auto mask = (gt_depth > 0.2f) & (gt_depth < 45.0f) & (rendered_depth > 0.1f) & (rendered_depth < 120.0f);
-                auto abs_diff = torch::abs(rendered_depth - gt_depth);
-                auto huber_elem = torch::where(abs_diff < kHuberDelta, 0.5f * abs_diff * abs_diff,
-                                               kHuberDelta * (abs_diff - 0.5f * kHuberDelta));
-                auto masked_huber = torch::where(mask, huber_elem, 0.0f);
-                auto denom = mask.to(torch::kFloat32).sum().clamp_min(1.0f);
-                auto depth_term = masked_huber.sum() / denom;
-                loss = loss + cur_lambda_depth * depth_term;
-                dep_scalar = depth_term.detach().item<float>();
+            // Dedicated per-pixel black-sky RGB + empty-sky transmittance loss normalized by total image pixels (H*W)
+            // so per-pixel sky gradient stays 1:1 balanced with foreground L1 regardless of sky fraction (2% vs 30%),
+            // eliminating colorful sky floaters without ever overpowering or eating building rooflines / tree twigs!
+            if (pc->mask_sky_ && has_sky_tensor && lambda_sky_empty > 0.0f) {
+                auto sky_f = pure_sky_eroded.to(torch::kFloat32);
+                const float total_pix = static_cast<float>(std::max<int64_t>(1, rendered_T.numel()));
+                auto sky_l1_rgb = (rendered_image.abs() * sky_f.unsqueeze(0)).sum() / (total_pix * 3.0f);
+                auto sky_alpha_pen = ((1.0f - rendered_T) * sky_f).sum() / total_pix;
+                loss = loss + (1.0f - lambda_dssim) * sky_l1_rgb + lambda_sky_empty * sky_alpha_pen;
             }
 
-            // Planar Flatness & Normal Alignment Regularizer (applied once per batch on b==0 to save compute)
+            float dep_scalar = 0.0f;
+            if (pc->optimize_depth_) {
+                const bool use_dual_tier = (lambda_lidar_init > 0.0f && lidar_depth.defined() &&
+                                            lidar_depth.numel() == rendered_depth.numel());
+                if (use_dual_tier) {
+                    // Tier-1: Exact 5cm LiDAR / Planar metric depth supervision (Log-Depth + Huber, gentle decay)
+                    auto lidar_mask = (lidar_depth > 0.3f) & (lidar_depth < 55.0f) & (rendered_depth > 0.1f) &
+                                      (rendered_depth < 120.0f);
+                    if (has_sky_tensor) lidar_mask = lidar_mask & (~sky_bool);
+                    if (pc->mask_dynamic_ && has_dyn_tensor) lidar_mask = lidar_mask & (~dyn_bool);
+                    auto log_diff = torch::abs(torch::log(rendered_depth.clamp_min(0.1f)) -
+                                               torch::log(lidar_depth.clamp_min(0.1f)));
+                    auto abs_diff = torch::abs(rendered_depth - lidar_depth);
+                    auto huber_elem = torch::where(abs_diff < kHuberDelta, 0.5f * abs_diff * abs_diff,
+                                                   kHuberDelta * (abs_diff - 0.5f * kHuberDelta));
+                    auto tier1_elem = torch::where(lidar_mask, 0.65f * log_diff + 0.35f * huber_elem, 0.0f);
+                    auto lidar_cnt = lidar_mask.to(torch::kFloat32).sum();
+                    auto lidar_term = tier1_elem.sum() / lidar_cnt.clamp_min(1.0f);
+                    auto has_lidar = (lidar_cnt > 0.5f).to(torch::kFloat32);
+                    float cur_lambda_lidar = lambda_lidar_init * (1.0f - 0.40f * static_cast<float>(t));
+                    loss = loss + (cur_lambda_lidar * has_lidar) * lidar_term;
+                    dep_scalar = lidar_term.detach().item<float>();
+
+                    // Tier-2: Dense PromptDA prior ONLY on non-LiDAR, non-sky, non-dynamic pixels (weak Log-Depth guidance)
+                    if (lambda_depth_init > 0.0f) {
+                        auto pda_mask = (lidar_depth <= 0.05f) & (gt_depth > 0.3f) & (gt_depth < 45.0f) &
+                                        (rendered_depth > 0.1f) & (rendered_depth < 120.0f);
+                        if (has_sky_tensor) pda_mask = pda_mask & (~sky_bool);
+                        if (pc->mask_dynamic_ && has_dyn_tensor) pda_mask = pda_mask & (~dyn_bool);
+                        auto pda_log = torch::abs(torch::log(rendered_depth.clamp_min(0.1f)) -
+                                                  torch::log(gt_depth.clamp_min(0.1f)));
+                        auto pda_cnt = pda_mask.to(torch::kFloat32).sum();
+                        auto pda_term = torch::where(pda_mask, pda_log, 0.0f).sum() / pda_cnt.clamp_min(1.0f);
+                        auto has_pda = (pda_cnt > 0.5f).to(torch::kFloat32);
+                        float cur_lambda_pda = (t < 0.6) ? lambda_depth_init : (lambda_depth_init * 0.35f);
+                        loss = loss + (cur_lambda_pda * has_pda) * pda_term;
+                    }
+                } else {
+                    float cur_lambda_depth = (t < 0.6) ? lambda_depth_init : (lambda_depth_init * 0.25f);
+                    auto mask = (gt_depth > 0.2f) & (gt_depth < 45.0f) & (rendered_depth > 0.1f) &
+                                (rendered_depth < 120.0f);
+                    if (has_sky_tensor) mask = mask & (~sky_bool);
+                    if (pc->mask_dynamic_ && has_dyn_tensor) mask = mask & (~dyn_bool);
+                    auto abs_diff = torch::abs(rendered_depth - gt_depth);
+                    auto huber_elem = torch::where(abs_diff < kHuberDelta, 0.5f * abs_diff * abs_diff,
+                                                   kHuberDelta * (abs_diff - 0.5f * kHuberDelta));
+                    auto masked_huber = torch::where(mask, huber_elem, 0.0f);
+                    auto denom = mask.to(torch::kFloat32).sum().clamp_min(1.0f);
+                    auto depth_term = masked_huber.sum() / denom;
+                    loss = loss + cur_lambda_depth * depth_term;
+                    dep_scalar = depth_term.detach().item<float>();
+                }
+            }
+
+            // Contract-space Depth Distortion Loss (2DGS / Mip-NeRF 360): compresses multi-layer floating haze
+            if (lambda_distortion_init > 0.0f && rendered_distortion.defined() &&
+                rendered_distortion.numel() == rendered_depth.numel()) {
+                float dist_ramp = std::clamp(static_cast<float>(t) / 0.15f, 0.25f, 1.0f);
+                torch::Tensor dist_term;
+                if (ignore_rgb_2d.defined()) {
+                    auto fg_m = (~ignore_rgb_2d);
+                    auto fg_cnt = fg_m.to(torch::kFloat32).sum().clamp_min(1.0f);
+                    dist_term = torch::where(fg_m, rendered_distortion, 0.0f).sum() / fg_cnt;
+                } else {
+                    dist_term = rendered_distortion.mean();
+                }
+                loss = loss + (lambda_distortion_init * dist_ramp) * dist_term;
+            }
+
+            // LiDAR Free-Space Carving Loss: penalizes floating opacity in empty air strictly in front of 5cm LiDAR surface
+            if (use_freespace_now && rendered_freespace.defined() &&
+                rendered_freespace.numel() == rendered_depth.numel()) {
+                auto fs_valid = (fs_cut_depth > 0.0f);
+                auto fs_cnt = fs_valid.to(torch::kFloat32).sum();
+                auto fs_term = torch::where(fs_valid, rendered_freespace, 0.0f).sum() / fs_cnt.clamp_min(1.0f);
+                auto has_fs = (fs_cnt > 0.5f).to(torch::kFloat32);
+                loss = loss + (lambda_freespace_init * has_fs) * fs_term;
+            }
+
+            // Planar Flatness & Normal Alignment + SH Higher-Order L2 + Free-Gaussian Opacity L1 Regularizers
             if (b == 0 && is_planar.defined() && is_planar.numel() == pc->xyz_.size(0)) {
                 auto scales = pc->getScaling();
                 auto thick_pen = torch::relu(scales.select(1, 2) - 0.008f);
@@ -1790,22 +2409,56 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
                 // Multiply by batch_size before inv_bs division so total flatness weight is batch-size invariant
                 loss = loss + (kLambdaFlat * static_cast<float>(batch_size)) * (reg_elem.sum() / p_denom);
             }
-            if (b == 0 && has_planar_atlas && pc->planar_atlas_tv_weight_ > 0.0) {
-                loss = loss + static_cast<float>(pc->planar_atlas_tv_weight_ * batch_size) * pc->planar_atlas_->TvLoss();
+            if (b == 0 && lambda_sh_reg > 0.0f && pc->sh_degree_ > 0 && pc->features_rest_.numel() > 0) {
+                loss = loss + (lambda_sh_reg * static_cast<float>(batch_size)) * pc->features_rest_.pow(2).mean();
             }
+            if (b == 0 && track_adc && lambda_free_opacity > 0.0f && pc->parent_ndt_idx_.defined() &&
+                pc->parent_ndt_idx_.numel() == pc->xyz_.size(0)) {
+                auto is_free_m = (pc->parent_ndt_idx_ == -1);
+                auto free_cnt = is_free_m.to(torch::kFloat32).sum();
+                auto has_free = (free_cnt > 0.5f).to(torch::kFloat32);
+                auto free_op =
+                    torch::where(is_free_m, pc->getOpacity().squeeze(1), 0.0f).sum() / free_cnt.clamp_min(1.0f);
+                loss = loss + (lambda_free_opacity * static_cast<float>(batch_size) * has_free) * free_op;
+            }
+            // Note: PlanarAtlas smoothness is applied via unconditionally-stable explicit proximal Laplacian
+            // inside StepMaskedAdam() rather than inside dense Adam, avoiding RGB checkerboard/rainbow divergence.
             if (has_planar_atlas && pc->planar_atlas_floater_reg_ > 0.0 && pc->planar_atlas_->last_floater_reg_.defined()) {
                 loss = loss + static_cast<float>(pc->planar_atlas_floater_reg_) * pc->planar_atlas_->last_floater_reg_;
                 pc->planar_atlas_->last_floater_reg_ = torch::Tensor();
             }
 
-            // Gentle canonical + temporal-smoothness regularization on per-frame exposure & pose jitter
+            // Gentle canonical + spatial/luminance TV + temporal-smoothness regularization on exposure & pose jitter
             if (use_exp) {
-                loss = loss + 0.05f * (active_exp - eye_3x4).pow(2).mean();
-                if (cam_idx > 0) {
-                    loss = loss + 0.05f * (active_exp - per_frame_exp.select(0, cam_idx - 1)).pow(2).mean();
-                }
-                if (cam_idx + 1 < n_cams) {
-                    loss = loss + 0.05f * (active_exp - per_frame_exp.select(0, cam_idx + 1)).pow(2).mean();
+                if (use_bilagrid_mode) {
+                    const float w_tv = static_cast<float>(pc->bilagrid_tv_weight_);
+                    const float w_id = static_cast<float>(pc->bilagrid_id_weight_);
+                    const float w_tmp = static_cast<float>(pc->bilagrid_temp_weight_);
+                    if (w_tv > 0.0f) {
+                        auto tv_l = (active_bg.slice(1, 1) - active_bg.slice(1, 0, -1)).pow(2).mean();
+                        auto tv_y = (active_bg.slice(2, 1) - active_bg.slice(2, 0, -1)).pow(2).mean();
+                        auto tv_x = (active_bg.slice(3, 1) - active_bg.slice(3, 0, -1)).pow(2).mean();
+                        loss = loss + w_tv * (tv_l + tv_y + tv_x);
+                    }
+                    if (w_id > 0.0f) {
+                        loss = loss + w_id * (active_bg - eye_bg).pow(2).mean();
+                    }
+                    if (w_tmp > 0.0f) {
+                        if (cam_idx > 0) {
+                            loss = loss + w_tmp * (active_bg - per_frame_bilagrid.select(0, cam_idx - 1)).pow(2).mean();
+                        }
+                        if (cam_idx + 1 < n_cams) {
+                            loss = loss + w_tmp * (active_bg - per_frame_bilagrid.select(0, cam_idx + 1)).pow(2).mean();
+                        }
+                    }
+                } else {
+                    loss = loss + 0.05f * (active_exp - eye_3x4).pow(2).mean();
+                    if (cam_idx > 0) {
+                        loss = loss + 0.05f * (active_exp - per_frame_exp.select(0, cam_idx - 1)).pow(2).mean();
+                    }
+                    if (cam_idx + 1 < n_cams) {
+                        loss = loss + 0.05f * (active_exp - per_frame_exp.select(0, cam_idx + 1)).pow(2).mean();
+                    }
                 }
             }
             if (use_fp) {
@@ -1833,9 +2486,12 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
 
             if (track_adc && screenspace_pts.grad().defined()) {
                 torch::NoGradGuard no_grad;
-                // Undo 1/batch_size scaling so kGradThresh stays invariant across batch sizes
-                auto g2d = screenspace_pts.grad().index({torch::indexing::Slice(), torch::indexing::Slice(0, 2)}).norm(2, 1) *
-                           static_cast<float>(batch_size);
+                // Undo 1/batch_size scaling so kGradThresh stays invariant across batch sizes.
+                // AbsGS: channel 2 stores exact per-pixel accumulated hypot(|dL/dx|, |dL/dy|).
+                auto g2d = pc->use_abs_grad_
+                               ? (screenspace_pts.grad().select(1, 2) * static_cast<float>(batch_size))
+                               : (screenspace_pts.grad().index({torch::indexing::Slice(), torch::indexing::Slice(0, 2)}).norm(2, 1) *
+                                  static_cast<float>(batch_size));
                 auto vis_f = visible.to(torch::kFloat32);
                 grad_accum.add_(g2d * vis_f);
                 grad_count.add_(vis_f);
@@ -1849,13 +2505,18 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
         pc->sparse_optimizer_->set_visibility_and_N(batch_visible, pc->xyz_.size(0));
         pc->sparse_optimizer_->step();
         pc->sparse_optimizer_->zero_grad(true);
-        if (has_planar_atlas && atlas_opt) {
-            atlas_opt->step();
-            atlas_opt->zero_grad();
-            pc->planar_atlas_->ClampParams();
+        if (has_planar_atlas) {
+            pc->planar_atlas_->StepMaskedAdam(atlas_lr_mult, /*update_sh1=*/true);
         }
 
-        if (use_exp && per_frame_exp.defined()) {
+        if (use_exp && use_bilagrid_mode && per_frame_bilagrid.defined()) {
+            row_sparse_adam_step(per_frame_bilagrid, bg_m, bg_v, bg_step, cur_bg_lr);
+            torch::NoGradGuard no_grad;
+            auto delta_bg = per_frame_bilagrid - eye_bg.unsqueeze(0);
+            delta_bg = torch::max(torch::min(delta_bg, bg_delta_lim), -bg_delta_lim);
+            delta_bg.sub_(delta_bg.mean(0, /*keepdim=*/true));
+            per_frame_bilagrid.copy_(eye_bg.unsqueeze(0) + delta_bg);
+        } else if (use_exp && per_frame_exp.defined()) {
             row_sparse_adam_step(per_frame_exp, exp_m, exp_v, exp_step, cur_exp_lr);
             torch::NoGradGuard no_grad;
             auto delta_e = per_frame_exp - eye_3x4.unsqueeze(0);
@@ -1906,10 +2567,15 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
         // Progressive-Quota Anchored ADC triggered on view-render milestones
         if (actual_target_views >= 2000 && views_seen >= next_densify_views && views_seen <= kDensifyUntilViews) {
             auto avg_grad = grad_accum / grad_count.clamp_min(1.0f);
-            pc->densifyAndPruneNDT(avg_grad, kGradThresh, kMaxGaussians, kMinOpacity, kMaxAddPerRound);
+            pc->densifyAndPruneNDT(avg_grad, kGradThresh, kMaxGaussians, kMinOpacity, kMaxAddPerRound, obs_view_count,
+                                   edge_view_seen);
+            pc->compute3DFilter(dataset->train_cameras_);
             is_planar = build_planar_mask();
             grad_accum = torch::zeros({pc->xyz_.size(0)}, torch::kFloat32).cuda();
             grad_count = torch::zeros({pc->xyz_.size(0)}, torch::kFloat32).cuda();
+            obs_view_count = torch::zeros({pc->xyz_.size(0)}, torch::kInt32).cuda();
+            last_obs_cam_id = torch::full({pc->xyz_.size(0)}, -1, torch::kInt32).cuda();
+            edge_view_seen = torch::zeros({pc->xyz_.size(0)}, torch::kBool).cuda();
             next_densify_views += kDensifyIntervalViews;
         }
 
@@ -1940,7 +2606,6 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
     }
     if (has_planar_atlas) {
         pc->planar_atlas_->last_floater_reg_ = torch::Tensor();
-        pc->densifyAndPruneNDT(torch::zeros({pc->xyz_.size(0)}, gpu_f32), 1e9f, 0, 0.015f, 0);
     }
     pc->sh_degree_ = target_sh_degree;
     // Restore unscaled base LRs on sparse_optimizer_
@@ -2028,9 +2693,42 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
         }
     }
 
-    // Bake zero-mean continuous camera auto-exposure curve E(t) onto train + test cameras
+    // Bake zero-mean continuous exposure (3D Bilateral Grid or Affine E(t)) onto train + test cameras
     // (pure timestamp interpolation for unseen Novel Views, zero test-GT leakage; SH & pc->exposure_ remain canonical!)
-    if (pc->apply_exposure_ && per_frame_exp.defined()) {
+    if (use_bilagrid_mode && per_frame_bilagrid.defined()) {
+        torch::NoGradGuard no_grad;
+        auto bg_dev = (per_frame_bilagrid - eye_bg.unsqueeze(0)).abs().mean().item<float>();
+        LOG(INFO) << "[GS3D-NDT] Continuous zero-mean 3D Bilateral Grid B(t) avg abs deviation from identity: "
+                  << std::fixed << std::setprecision(4) << bg_dev
+                  << " (timestamp-interpolated onto unseen Novel Views; SH canonical)";
+        pc->exposure_.copy_(eye_3x4);
+        auto bg_cpu_all = per_frame_bilagrid.detach().to(torch::kCPU).contiguous();
+        std::vector<double> train_ts_exp(n_cams, 0.0);
+        for (int i = 0; i < n_cams; ++i) {
+            dataset->train_cameras_[i]->bilateral_grid_ = bg_cpu_all.select(0, i).clone();
+            train_ts_exp[i] = dataset->train_cameras_[i]->timestamp_;
+        }
+        for (auto& cam : dataset->test_cameras_) {
+            if (n_cams > 0) {
+                auto it = std::lower_bound(train_ts_exp.begin(), train_ts_exp.end(), cam->timestamp_);
+                if (it == train_ts_exp.begin()) {
+                    cam->bilateral_grid_ = bg_cpu_all.select(0, 0).clone();
+                } else if (it == train_ts_exp.end()) {
+                    cam->bilateral_grid_ = bg_cpu_all.select(0, n_cams - 1).clone();
+                } else {
+                    int idx1 = static_cast<int>(it - train_ts_exp.begin());
+                    int idx0 = idx1 - 1;
+                    double denom = train_ts_exp[idx1] - train_ts_exp[idx0];
+                    float alpha = (denom > 1e-6)
+                                      ? static_cast<float>(std::clamp((cam->timestamp_ - train_ts_exp[idx0]) / denom, 0.0, 1.0))
+                                      : 0.0f;
+                    cam->bilateral_grid_ = ((1.0f - alpha) * bg_cpu_all.select(0, idx0) +
+                                            alpha * bg_cpu_all.select(0, idx1))
+                                               .clone();
+                }
+            }
+        }
+    } else if (pc->apply_exposure_ && per_frame_exp.defined()) {
         torch::NoGradGuard no_grad;
         auto exp_dev = (per_frame_exp - eye_3x4.unsqueeze(0)).abs().mean().item<float>();
         LOG(INFO) << "[GS3D-NDT] Continuous zero-mean exposure E(t) avg abs deviation from identity: " << std::fixed
@@ -2102,14 +2800,38 @@ void evaluateVisualQuality(const std::shared_ptr<Dataset>& dataset, std::shared_
 
     auto eval_set = [&](const std::vector<std::shared_ptr<Camera>>& cams, const std::string& tag) {
         if (cams.empty()) return;
-        double psnrs = 0.0, ssims = 0.0, lpipss = 0.0;
+        double psnrs = 0.0, fg_psnrs = 0.0, ssims = 0.0, lpipss = 0.0;
+        int fg_cnt_views = 0;
         for (const auto& cam : cams) {
-            auto render_pkg = render(cam, pc, bg, pc->apply_exposure_, false, 1.0f, torch::Tensor(), cam->exposure_3x4_);
+            auto render_pkg = render(cam, pc, bg, pc->apply_exposure_, false, 1.0f, torch::Tensor(),
+                                     cam->exposure_3x4_, cam->bilateral_grid_);
             auto rendered_image = std::get<0>(render_pkg).clamp(0, 1);
             auto rendered_depth = std::get<1>(render_pkg);
             auto gt_image = cam->original_image_.cuda().clamp(0, 1);
             psnrs += loss_utils::psnr(rendered_image, gt_image).mean().item<double>();
             ssims += loss_utils::ssim(rendered_image, gt_image).item<double>();
+            const bool use_fg_m =
+                (pc->mask_sky_ && cam->sky_mask_.defined() && cam->sky_mask_.numel() > 0) ||
+                (pc->mask_dynamic_ && cam->dynamic_mask_.defined() && cam->dynamic_mask_.numel() > 0);
+            if (use_fg_m) {
+                auto valid_2d = torch::ones({rendered_image.size(1), rendered_image.size(2)},
+                                            torch::TensorOptions().dtype(torch::kBool).device(torch::kCUDA));
+                if (pc->mask_sky_ && cam->sky_mask_.defined() && cam->sky_mask_.numel() > 0) {
+                    valid_2d = valid_2d & (cam->sky_mask_.cuda() < 0.5f);
+                }
+                if (pc->mask_dynamic_ && cam->dynamic_mask_.defined() && cam->dynamic_mask_.numel() > 0) {
+                    valid_2d = valid_2d & (cam->dynamic_mask_.cuda() < 0.5f);
+                }
+                auto fg_m = valid_2d.unsqueeze(0).expand_as(rendered_image);
+                auto n_fg = fg_m.to(torch::kFloat32).sum().item<double>();
+                if (n_fg > 10.0) {
+                    auto fg_mse = (torch::where(fg_m, (rendered_image - gt_image).pow(2), 0.0f).sum() / n_fg)
+                                      .clamp_min(1e-10f)
+                                      .item<double>();
+                    fg_psnrs += 10.0 * std::log10(1.0 / fg_mse);
+                    fg_cnt_views++;
+                }
+            }
             if (has_lpips) {
                 std::vector<torch::jit::IValue> inputs{rendered_image.unsqueeze(0), gt_image.unsqueeze(0)};
                 lpipss += m_lpips.forward(inputs).toTensor().item<double>();
@@ -2140,8 +2862,12 @@ void evaluateVisualQuality(const std::shared_ptr<Dataset>& dataset, std::shared_
             }
         }
         const double cnt = static_cast<double>(cams.size());
+        std::ostringstream fg_str;
+        if (fg_cnt_views > 0) {
+            fg_str << " | FG_PSNR(Non-Sky)=" << std::fixed << std::setprecision(2) << (fg_psnrs / fg_cnt_views);
+        }
         LOG(INFO) << "[GS3D] " << tag << " (" << cams.size() << " views) | PSNR=" << std::fixed << std::setprecision(2)
-                  << (psnrs / cnt) << " | SSIM=" << std::setprecision(3) << (ssims / cnt)
+                  << (psnrs / cnt) << fg_str.str() << " | SSIM=" << std::setprecision(3) << (ssims / cnt)
                   << (has_lpips ? (" | LPIPS=" + std::to_string(lpipss / cnt)) : "");
     };
 

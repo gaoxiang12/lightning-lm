@@ -58,7 +58,12 @@ namespace CudaRasterizer {
 			int* radii = nullptr,
 			bool debug = false,
 			bool no_color = false,
-			bool save_for_backward = true);
+			bool save_for_backward = true,
+			bool use_mip_filter = false,
+			const float* freespace_cut_depth = nullptr,
+			float* out_distortion = nullptr,
+			float* out_freespace = nullptr,
+			float* out_max_weight = nullptr);
 
 		static void backward(
 			const int P, int D, int M, int R, int B,
@@ -68,6 +73,7 @@ namespace CudaRasterizer {
 			const float* dc,
 			const float* shs,
 			const float* colors_precomp,
+			const float* opacities,
 			const float* scales,
 			const float scale_modifier,
 			const float* rotations,
@@ -88,6 +94,9 @@ namespace CudaRasterizer {
 			const float* dL_dpix,
 			const float* dL_dpix_depth,
 			const float* dL_dpix_T_term,
+			const float* dL_dpix_dist,
+			const float* dL_dpix_freespace,
+			const float* freespace_cut_depth,
 			float* dL_dmean2D,
 			float* dL_dconic,
 			float* dL_dopacity,
@@ -100,7 +109,8 @@ namespace CudaRasterizer {
 			float* dL_drot,
 			float* dL_ddepth,
 			const float lambda_erank,
-			bool debug);
+			bool debug,
+			bool use_mip_filter = false);
 	};
 };
 

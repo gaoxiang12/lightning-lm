@@ -145,11 +145,34 @@ gs3d:
   lambda_dssim: 0.2
   optimize_depth: true
   lambda_depth: 0.015
+  lambda_lidar_depth: 0.08
+  mask_sky: true
+  mask_dynamic: true
+  lambda_sky_empty: 0.25
+  sky_empty_erode_px: 2
+  max_gaussian_scale: 0.80
+  max_gaussian_aspect: 45.0
+  use_sam3_masks: true
+  sam3_mask_test_views: true
+  sam3_python_bin: /data/gaoxiang/Code/starVLA/.venv-sam3/bin/python
+  sam3_script_path: ./scripts/sam3_mask_worker.py
+  sam3_weights_path: /data/gaoxiang/Code/starVLA/playground/Pretrained/sam3
+  sam3_sky_prompts: "sky"
+  sam3_dyn_prompts: "person, motorcycle, scooter, bicycle"
+  sam3_batch_size: 8
   iteration_decay: false
 
   # 开启零均值连续自动曝光补偿（缓解逆光/阴影切换帧亮度差，SH 保持规范曝光）
   apply_exposure: true
   exposure_lr: 0.002
+  use_bilateral_grid: true
+  bilagrid_x: 12
+  bilagrid_y: 8
+  bilagrid_w: 8
+  bilagrid_lr: 0.005
+  bilagrid_tv_weight: 0.05
+  bilagrid_temp_weight: 0.05
+  bilagrid_id_weight: 0.05
   skybox_points_num: 0
   skybox_radius: 1000
 
@@ -175,3 +198,15 @@ gs3d:
   refine_cam_poses: true
   extrinsic_lr: 0.0005
   cam_pose_lr: 0.0002
+
+  use_planar_atlas: true
+  planar_atlas_include_walls: false
+  planar_atlas_texel_size: 0.025
+  planar_atlas_max_rms: 0.06
+  planar_atlas_cull_thick: 0.08
+  planar_atlas_min_voxels: 16
+  planar_atlas_warm_epochs: 6
+  planar_atlas_auto_glass_punch: false
+  planar_atlas_lr: 0.005
+  planar_atlas_tv_weight: 0.006
+  planar_atlas_floater_reg: 0.006

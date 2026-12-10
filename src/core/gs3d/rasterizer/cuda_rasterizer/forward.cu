@@ -77,16 +77,10 @@ __device__ glm::vec3 computeColorFromSH(int idx, int deg, int max_coeffs, const 
 }
 
 __device__ float3 computeCov2D(const float3& mean, float focal_x, float focal_y, float tan_fovx, float tan_fovy, 
-							   float limx_neg, float limx_pos, float limy_neg, float limy_pos, const float* cov3D, const float* viewmatrix)
+							   float limx_neg, float limx_pos, float limy_neg, float limy_pos, const float* cov3D, const float* viewmatrix,
+							   bool use_mip_filter, float& out_comp)
 {
 	float3 t = transformPoint4x3(mean, viewmatrix);
-
-	// const float limx = 1.3f * tan_fovx;
-	// const float limy = 1.3f * tan_fovy;
-	// const float txtz = t.x / t.z;
-	// const float tytz = t.y / t.z;
-	// t.x = min(limx, max(-limx, txtz)) * t.z;
-	// t.y = min(limy, max(-limy, tytz)) * t.z;
 
 	const float txtz = t.x / t.z;
 	const float tytz = t.y / t.z;
@@ -112,9 +106,19 @@ __device__ float3 computeCov2D(const float3& mean, float focal_x, float focal_y,
 
 	glm::mat3 cov = glm::transpose(T) * Vrk * T;
 
-	cov[0][0] += 0.3f;
-	cov[1][1] += 0.3f;
-	return { float(cov[0][0]), float(cov[0][1]), float(cov[1][1]) };
+	const float a0 = float(cov[0][0]);
+	const float b0 = float(cov[0][1]);
+	const float c0 = float(cov[1][1]);
+	const float a = a0 + 0.3f;
+	const float c = c0 + 0.3f;
+	if (use_mip_filter) {
+		const float det_orig = fmaxf(a0 * c0 - b0 * b0, 0.0f);
+		const float det_blur = a * c - b0 * b0;
+		out_comp = (det_blur > 1e-8f) ? sqrtf(fmaxf(det_orig / det_blur, 0.0f)) : 0.0f;
+	} else {
+		out_comp = 1.0f;
+	}
+	return { a, b0, c };
 }
 
 __device__ void computeCov3D(const glm::vec3 scale, float mod, const glm::vec4 rot, float* cov3D)
@@ -259,7 +263,7 @@ __global__ void preprocessCUDA(int P, int D, int M,
 	float4* conic_opacity,
 	const dim3 grid,
 	uint32_t* tiles_touched,
-	bool prefiltered, bool no_color) 
+	bool prefiltered, bool no_color, bool use_mip_filter) 
 {
 	auto idx = cg::this_grid().thread_rank();
 	bool active = true;
@@ -291,14 +295,15 @@ __global__ void preprocessCUDA(int P, int D, int M,
 		#pragma unroll
 		for (int c = 0; c < 6; ++c) cov3D_dst[c] = cov3D_local[c];
 	}
-	float3 cov = computeCov2D(p_orig, focal_x, focal_y, tan_fovx, tan_fovy, limx_neg, limx_pos, limy_neg, limy_pos, cov3D_local, viewmatrix);
+	float mip_comp = 1.0f;
+	float3 cov = computeCov2D(p_orig, focal_x, focal_y, tan_fovx, tan_fovy, limx_neg, limx_pos, limy_neg, limy_pos, cov3D_local, viewmatrix, use_mip_filter, mip_comp);
 
 	float det = (cov.x * cov.z - cov.y * cov.y);
 	if (det <= 0.0f) { active = false; }
 	float det_inv = (det > 0.0f) ? (1.f / det) : 0.f;
 	float3 conic = { cov.z * det_inv, -cov.y * det_inv, cov.x * det_inv };
 
-	const float4 co = { conic.x, conic.y, conic.z, opacities[idx] };
+	const float4 co = { conic.x, conic.y, conic.z, opacities[idx] * mip_comp };
 	if (co.w < OPACITY_THRESHOLD) { active = false; }
 	if (__ballot_sync(WARP_MASK, active) == 0) return;  // early stop if whole warp culled
 	
@@ -334,6 +339,7 @@ renderCUDA(
 	const uint32_t* __restrict__ point_list,
 	const uint32_t* __restrict__ per_tile_bucket_offset, uint32_t* __restrict__ bucket_to_tile,
 	float* __restrict__ sampled_T, float* __restrict__ sampled_ar, float* __restrict__ sampled_ad,
+	float* __restrict__ sampled_am, float* __restrict__ sampled_adist,
 	int W, int H,
 	const float2* __restrict__ points_xy_image, 
 	const float* __restrict__ depths,
@@ -342,9 +348,14 @@ renderCUDA(
 	uint32_t* __restrict__ n_contrib,
 	uint32_t* __restrict__ max_contrib,
 	const float* __restrict__ bg_color,
+	const float* __restrict__ freespace_cut_depth,
 	float* __restrict__ out_color,
 	float* __restrict__ out_final_T,
 	float* __restrict__ out_depth,
+	float* __restrict__ out_distortion,
+	float* __restrict__ out_B_tot,
+	float* __restrict__ out_freespace,
+	float* __restrict__ out_max_weight,
 	bool no_color) 
 {
 	// Identify current tile and associated min/max pixel range.
@@ -398,6 +409,10 @@ renderCUDA(
 	uint32_t contributor_real = 0;
 	float C[CHANNELS] = { 0 };
 	float depth_render = 0.f;
+	float dist_B = 0.f;
+	float dist_acc = 0.f;
+	float fs_occ = 0.f;
+	const float d_cut = (inside && freespace_cut_depth != nullptr) ? freespace_cut_depth[pix_id] : 0.f;
 
 	// Iterate over batches until all done or range is complete
 	for (int i = 0; i < rounds; i++, toDo -= BLOCK_SIZE) 
@@ -431,6 +446,12 @@ renderCUDA(
 					sampled_ar[(bbm * BLOCK_SIZE * CHANNELS) + ch * BLOCK_SIZE + block.thread_rank()] = C[ch];  //
 				}
 				sampled_ad[(bbm * BLOCK_SIZE) + block.thread_rank()] = depth_render;
+				if (sampled_am != nullptr) {
+					sampled_am[(bbm * BLOCK_SIZE) + block.thread_rank()] = dist_B;
+				}
+				if (sampled_adist != nullptr) {
+					sampled_adist[(bbm * BLOCK_SIZE) + block.thread_rank()] = dist_acc;
+				}
 				++bbm;
 			}
 
@@ -460,9 +481,22 @@ renderCUDA(
 			// Eq. (3) from 3D Gaussian splatting paper.
 			if (!no_color) 
 			{
+				const float weight = alpha * T;
+				const int gid = collected_id[j];
 				for (int ch = 0; ch < CHANNELS; ch++) 
-					C[ch] += features[collected_id[j] * CHANNELS + ch] * alpha * T;
-				depth_render += collected_depth[j] * alpha * T;
+					C[ch] += features[gid * CHANNELS + ch] * weight;
+				const float z_g = collected_depth[j];
+				depth_render += z_g * weight;
+				const float m_g = z_g / (1.0f + fmaxf(z_g, 0.0f));
+				const float A_prev = 1.0f - T;
+				dist_acc += 2.0f * weight * (m_g * A_prev - dist_B);
+				dist_B += weight * m_g;
+				if (d_cut > 0.0f && z_g < d_cut) {
+					fs_occ += weight;
+				}
+				if (out_max_weight != nullptr && weight > 0.02f && weight > out_max_weight[gid]) {
+					atomicMax(reinterpret_cast<int*>(&out_max_weight[gid]), __float_as_int(weight));
+				}
 				contributor_real++;
 			}
 
@@ -482,6 +516,9 @@ renderCUDA(
 			for (int ch = 0; ch < CHANNELS; ch++) 
 				out_color[ch * H * W + pix_id] = C[ch] + T * bg_color[ch];
 			out_depth[pix_id] = contributor_real ? depth_render / (1 - T) : 0.f;
+			if (out_distortion != nullptr) out_distortion[pix_id] = fmaxf(dist_acc, 0.f);
+			if (out_B_tot != nullptr) out_B_tot[pix_id] = dist_B;
+			if (out_freespace != nullptr) out_freespace[pix_id] = fs_occ;
 		}
 	}
 	if (!record_samples) { return; }
@@ -503,6 +540,7 @@ void FORWARD::render( const dim3 grid, dim3 block, const uint2* ranges,
 	const uint32_t* point_list,
 	const uint32_t* per_tile_bucket_offset, uint32_t* bucket_to_tile,
 	float* sampled_T, float* sampled_ar, float* sampled_ad,
+	float* sampled_am, float* sampled_adist,
 	int W, int H,
 	const float2* means2D,
 	const float* depths,
@@ -511,9 +549,14 @@ void FORWARD::render( const dim3 grid, dim3 block, const uint2* ranges,
 	uint32_t* n_contrib,
 	uint32_t* max_contrib,
 	const float* bg_color,
+	const float* freespace_cut_depth,
 	float* out_color, 
 	float* out_final_T,
 	float* out_depth,
+	float* out_distortion,
+	float* out_B_tot,
+	float* out_freespace,
+	float* out_max_weight,
 	bool no_color) 
 {
 	renderCUDA<NUM_CHAFFELS> <<<grid, block>>> (
@@ -521,6 +564,7 @@ void FORWARD::render( const dim3 grid, dim3 block, const uint2* ranges,
 		point_list,
 		per_tile_bucket_offset, bucket_to_tile,
 		sampled_T, sampled_ar, sampled_ad,
+		sampled_am, sampled_adist,
 		W, H,
 		means2D,
 		depths,
@@ -529,9 +573,14 @@ void FORWARD::render( const dim3 grid, dim3 block, const uint2* ranges,
 		n_contrib,
 		max_contrib,
 		bg_color,
+		freespace_cut_depth,
 		out_color,
 		out_final_T,
 		out_depth,
+		out_distortion,
+		out_B_tot,
+		out_freespace,
+		out_max_weight,
 		no_color);
 }
 
@@ -564,7 +613,7 @@ void FORWARD::preprocess(int P, int D, int M,
 	float4* conic_opacity,
 	const dim3 grid,
 	uint32_t* tiles_touched,
-	bool prefiltered, bool no_color)
+	bool prefiltered, bool no_color, bool use_mip_filter)
 {
 	preprocessCUDA<NUM_CHAFFELS> <<<(P + 255) / 256, 256>>> (
 		P, D, M,
@@ -596,5 +645,5 @@ void FORWARD::preprocess(int P, int D, int M,
 		conic_opacity,
 		grid,
 		tiles_touched,
-		prefiltered, no_color);
+		prefiltered, no_color, use_mip_filter);
 }

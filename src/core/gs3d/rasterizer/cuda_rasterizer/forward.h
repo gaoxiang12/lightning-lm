@@ -110,7 +110,8 @@ namespace FORWARD
 		const dim3 grid,
 		uint32_t* tiles_touched,
 		bool prefiltered, 
-		bool no_color);
+		bool no_color,
+		bool use_mip_filter = false);
 
 	// Main rasterization method.
 	void render(
@@ -119,6 +120,7 @@ namespace FORWARD
 		const uint32_t* point_list,
 		const uint32_t* per_tile_bucket_offset, uint32_t* bucket_to_tile,
 		float* sampled_T, float* sampled_ar, float* sampled_ad,
+		float* sampled_am, float* sampled_adist,
 		int W, int H,
 		const float2* points_xy_image,
 		const float* depth,
@@ -127,9 +129,14 @@ namespace FORWARD
 		uint32_t* n_contrib,
 		uint32_t* max_contrib,
 		const float* bg_color,
+		const float* freespace_cut_depth,
 		float* out_color,
 		float* out_final_T,
 		float* out_depth,
+		float* out_distortion,
+		float* out_B_tot,
+		float* out_freespace,
+		float* out_max_weight,
 		bool no_color);
 }
 

@@ -264,6 +264,10 @@ CudaRasterizer::ImageState CudaRasterizer::ImageState::fromChunk(char*& chunk, s
 	obtain(chunk, img.max_contrib, N, 128);
 	obtain(chunk, img.pixel_colors, N * NUM_CHAFFELS, 128);
 	obtain(chunk, img.pixel_depth, N, 128);
+	obtain(chunk, img.pixel_final_T, N, 128);
+	obtain(chunk, img.pixel_B_tot, N, 128);
+	obtain(chunk, img.pixel_dist, N, 128);
+	obtain(chunk, img.pixel_freespace, N, 128);
 	obtain(chunk, img.bucket_count, N, 128);
 	obtain(chunk, img.bucket_offsets, N, 128);
 	cub::DeviceScan::InclusiveSum(nullptr, img.bucket_count_scan_size, img.bucket_count, img.bucket_count, N);
@@ -278,6 +282,8 @@ CudaRasterizer::SampleState CudaRasterizer::SampleState::fromChunk(char *& chunk
 	obtain(chunk, sample.T, C * BLOCK_SIZE, 128);
 	obtain(chunk, sample.ar, NUM_CHAFFELS * C * BLOCK_SIZE, 128);
 	obtain(chunk, sample.ad, C * BLOCK_SIZE, 128);
+	obtain(chunk, sample.am, C * BLOCK_SIZE, 128);
+	obtain(chunk, sample.adist, C * BLOCK_SIZE, 128);
 	return sample;
 }
 
@@ -345,7 +351,12 @@ std::tuple<int,int> CudaRasterizer::Rasterizer::forward(
 	float* out_final_T,
 	float* out_depth,
 	int* radii,
-	bool debug, bool no_color, bool save_for_backward) 
+	bool debug, bool no_color, bool save_for_backward,
+	bool use_mip_filter,
+	const float* freespace_cut_depth,
+	float* out_distortion,
+	float* out_freespace,
+	float* out_max_weight) 
 {
 	if (NUM_CHAFFELS != 3 && colors_precomp == nullptr) 
 	{ 
@@ -396,7 +407,8 @@ std::tuple<int,int> CudaRasterizer::Rasterizer::forward(
 		tile_grid,
 		geomState.tiles_touched,
 		prefiltered, 
-		no_color
+		no_color,
+		use_mip_filter
 	), debug)
 
 	CHECK_CUDA(cub::DeviceScan::InclusiveSum(geomState.scanning_space, geomState.scan_size, geomState.tiles_touched, geomState.point_offsets, P), debug)
@@ -464,6 +476,8 @@ std::tuple<int,int> CudaRasterizer::Rasterizer::forward(
 		sampleState.T, 
 		sampleState.ar,
 		sampleState.ad,
+		sampleState.am,
+		sampleState.adist,
 		width, height,
 		geomState.means2D,
 		geomState.depths,
@@ -472,14 +486,28 @@ std::tuple<int,int> CudaRasterizer::Rasterizer::forward(
 		imgState.n_contrib,
 		imgState.max_contrib,
 		background,
-		out_color, out_final_T, out_depth, no_color), debug)
+		freespace_cut_depth,
+		out_color, out_final_T, out_depth,
+		out_distortion,
+		record_samples ? imgState.pixel_B_tot : nullptr,
+		out_freespace,
+		out_max_weight,
+		no_color), debug)
 
 	if (record_samples) 
 	{
 		// out_color -> imgState.pixel_colors
 		// out_depth -> imgState.pixel_depth
+		// out_final_T -> imgState.pixel_final_T (for exact normalized depth quotient-rule backward)
 		CHECK_CUDA(cudaMemcpy(imgState.pixel_colors, out_color, sizeof(float) * width * height * NUM_CHAFFELS, cudaMemcpyDeviceToDevice), debug);
 		CHECK_CUDA(cudaMemcpy(imgState.pixel_depth, out_depth, sizeof(float) * width * height, cudaMemcpyDeviceToDevice), debug);
+		CHECK_CUDA(cudaMemcpy(imgState.pixel_final_T, out_final_T, sizeof(float) * width * height, cudaMemcpyDeviceToDevice), debug);
+		if (out_distortion != nullptr) {
+			CHECK_CUDA(cudaMemcpy(imgState.pixel_dist, out_distortion, sizeof(float) * width * height, cudaMemcpyDeviceToDevice), debug);
+		}
+		if (out_freespace != nullptr) {
+			CHECK_CUDA(cudaMemcpy(imgState.pixel_freespace, out_freespace, sizeof(float) * width * height, cudaMemcpyDeviceToDevice), debug);
+		}
 	}
 	return std::make_tuple(num_rendered, bucket_sum);
 }
@@ -492,6 +520,7 @@ void CudaRasterizer::Rasterizer::backward(
 	const float* dc,
 	const float* shs,
 	const float* colors_precomp,
+	const float* opacities,
 	const float* scales,
 	const float scale_modifier,
 	const float* rotations,
@@ -512,6 +541,9 @@ void CudaRasterizer::Rasterizer::backward(
 	const float* dL_dpix,
 	const float* dL_dpix_depth,
 	const float* dL_dpix_T_term,
+	const float* dL_dpix_dist,
+	const float* dL_dpix_freespace,
+	const float* freespace_cut_depth,
 	float* dL_dmean2D,
 	float* dL_dconic,
 	float* dL_dopacity,
@@ -524,7 +556,8 @@ void CudaRasterizer::Rasterizer::backward(
 	float* dL_drot,
 	float* dL_ddepth,
 	const float lambda_erank,
-	bool debug) 
+	bool debug,
+	bool use_mip_filter) 
 {
 	const float focal_y = height / (2.0f * tan_fovy);
 	const float focal_x = width / (2.0f * tan_fovx);
@@ -549,6 +582,8 @@ void CudaRasterizer::Rasterizer::backward(
 		sampleState.T,
 		sampleState.ar,
 		sampleState.ad,
+		sampleState.am,
+		sampleState.adist,
 		background,
 		geomState.means2D,
 		geomState.depths,
@@ -558,9 +593,16 @@ void CudaRasterizer::Rasterizer::backward(
 		imgState.max_contrib,
 		imgState.pixel_colors,
 		imgState.pixel_depth,
+		imgState.pixel_final_T,
+		imgState.pixel_B_tot,
+		imgState.pixel_dist,
+		imgState.pixel_freespace,
+		freespace_cut_depth,
 		dL_dpix,
 		dL_dpix_depth,
 		dL_dpix_T_term,
+		dL_dpix_dist,
+		dL_dpix_freespace,
 		(float3*)dL_dmean2D,
 		(float4*)dL_dconic,
 		dL_dopacity,
@@ -576,6 +618,7 @@ void CudaRasterizer::Rasterizer::backward(
 		geomState.clamped,
 		(glm::vec3*)scales,
 		(glm::vec4*)rotations,
+		opacities,
 		scale_modifier,
 		cov3D_ptr,
 		viewmatrix,
@@ -589,6 +632,7 @@ void CudaRasterizer::Rasterizer::backward(
 		(glm::vec3*)campos,
 		(float3*)dL_dmean2D,
 		dL_dconic,
+		dL_dopacity,
 		(glm::vec3*)dL_dmean3D,
 		dL_dcolor,
 		dL_ddepth,
@@ -597,5 +641,6 @@ void CudaRasterizer::Rasterizer::backward(
 		dL_dsh,
 		(glm::vec3*)dL_dscale,
 		(glm::vec4*)dL_drot,
-		lambda_erank), debug)
+		lambda_erank,
+		use_mip_filter), debug)
 }

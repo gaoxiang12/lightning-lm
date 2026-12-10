@@ -61,7 +61,8 @@ DepthCompleter::~DepthCompleter() {
 #endif
 }
 
-cv::Mat DepthCompleter::buildDensePromptDepth(const cv::Mat& depthImage, int promptH, int promptW) {
+cv::Mat DepthCompleter::buildDensePromptDepth(const cv::Mat& depthImage, int promptH, int promptW,
+                                              const cv::Mat& skyMask) {
     cv::Mat low(promptH, promptW, CV_32FC1, cv::Scalar(0.0f));
     if (depthImage.empty() || promptH <= 0 || promptW <= 0) {
         low.setTo(10.0f);
@@ -100,11 +101,70 @@ cv::Mat DepthCompleter::buildDensePromptDepth(const cv::Mat& depthImage, int pro
         low.setTo(10.0f);
         return low;
     }
+
+    // Downsample optional skyMask to prompt resolution (majority vote in cell)
+    cv::Mat low_sky(promptH, promptW, CV_8UC1, cv::Scalar(0));
+    if (!skyMask.empty() && skyMask.rows == H && skyMask.cols == W) {
+        cv::Mat sky_f32;
+        cv::resize(skyMask, sky_f32, cv::Size(promptW, promptH), 0.0, 0.0, cv::INTER_AREA);
+        for (int py = 0; py < promptH; ++py) {
+            const uint8_t* sp = sky_f32.ptr<uint8_t>(py);
+            uint8_t* dp = low_sky.ptr<uint8_t>(py);
+            const float* lp = low.ptr<float>(py);
+            for (int px = 0; px < promptW; ++px) {
+                if (sp[px] >= 128 && lp[px] <= 0.0f) {
+                    dp[px] = 255;
+                }
+            }
+        }
+    }
+
+    // Compute robust valid LiDAR depth range & smoothed skyline (median across columns to ignore narrow poles)
+    std::vector<float> seed_vals;
+    seed_vals.reserve(static_cast<size_t>(valid_cells));
+    std::vector<int> col_top_y(promptW, promptH);
+    for (int py = 0; py < promptH; ++py) {
+        const float* lptr = low.ptr<float>(py);
+        for (int px = 0; px < promptW; ++px) {
+            if (lptr[px] > 0.05f && std::isfinite(lptr[px])) {
+                seed_vals.push_back(lptr[px]);
+                if (py < col_top_y[px]) col_top_y[px] = py;
+            }
+        }
+    }
+    float d_lo_valid = 0.5f;
+    float d_hi_valid = 35.0f;
+    if (seed_vals.size() > 16) {
+        size_t i_lo = seed_vals.size() / 100;
+        size_t i_hi = seed_vals.size() - 1 - std::max<size_t>(1, seed_vals.size() / 50);  // 98th percentile
+        std::nth_element(seed_vals.begin(), seed_vals.begin() + i_lo, seed_vals.end());
+        d_lo_valid = seed_vals[i_lo];
+        std::nth_element(seed_vals.begin(), seed_vals.begin() + i_hi, seed_vals.end());
+        d_hi_valid = std::max(d_lo_valid + 1.0f, seed_vals[i_hi]);
+    }
+    // Far-background fill value for sky/above-skyline voids: keeps PromptDA's internal [min,max] dynamic range intact
+    // while preventing 4m lamp-post Voronoi bleed into the sky!
+    const float d_far = std::clamp(d_hi_valid * 1.25f, 35.0f, 65.0f);
+
+    std::vector<int> col_top_y_smooth(promptW, promptH);
+    const int med_half = std::max(3, promptW / 18);
+    std::vector<int> win_buf;
+    win_buf.reserve(static_cast<size_t>(2 * med_half + 1));
+    for (int px = 0; px < promptW; ++px) {
+        win_buf.clear();
+        int x0 = std::max(0, px - med_half);
+        int x1 = std::min(promptW - 1, px + med_half);
+        for (int x = x0; x <= x1; ++x) win_buf.push_back(col_top_y[x]);
+        std::nth_element(win_buf.begin(), win_buf.begin() + win_buf.size() / 2, win_buf.end());
+        col_top_y_smooth[px] = win_buf[win_buf.size() / 2];
+    }
+
     if (valid_cells == promptH * promptW) {
         return low;
     }
 
-    // 2. Exact Voronoi nearest-neighbor fill via OpenCV distanceTransform(DIST_LABEL_PIXEL)
+    // 2. Bounded Voronoi nearest-neighbor fill via OpenCV distanceTransform(DIST_LABEL_PIXEL)
+    //    Sky cells and far-from-LiDAR cells above the smoothed skyline are assigned d_far instead of nearby pole depth.
     cv::Mat zero_mask(promptH, promptW, CV_8UC1);
     std::vector<float> seed_depths;
     seed_depths.reserve(static_cast<size_t>(valid_cells) + 1);
@@ -126,43 +186,44 @@ cv::Mat DepthCompleter::buildDensePromptDepth(const cv::Mat& depthImage, int pro
     cv::Mat dist, labels;
     cv::distanceTransform(zero_mask, dist, labels, cv::DIST_L2, cv::DIST_MASK_PRECISE, cv::DIST_LABEL_PIXEL);
 
+    const float r_max_above = std::max(5.0f, 0.06f * static_cast<float>(std::min(promptH, promptW)));
     const int max_label = static_cast<int>(seed_depths.size()) - 1;
     for (int py = 0; py < promptH; ++py) {
         float* lptr = low.ptr<float>(py);
+        const float* dist_ptr = dist.ptr<float>(py);
         const int32_t* lbl_ptr = labels.ptr<int32_t>(py);
+        const uint8_t* sky_ptr = low_sky.ptr<uint8_t>(py);
         for (int px = 0; px < promptW; ++px) {
             if (lptr[px] <= 0.0f) {
-                int lbl = lbl_ptr[px];
-                if (lbl >= 1 && lbl <= max_label) {
-                    lptr[px] = seed_depths[lbl];
+                if (sky_ptr[px] > 0 || (py < col_top_y_smooth[px] && dist_ptr[px] > r_max_above)) {
+                    lptr[px] = d_far;
                 } else {
-                    lptr[px] = 10.0f;
+                    int lbl = lbl_ptr[px];
+                    if (lbl >= 1 && lbl <= max_label) {
+                        lptr[px] = seed_depths[lbl];
+                    } else {
+                        lptr[px] = d_far;
+                    }
                 }
             }
         }
     }
 
-    // Light 3x3 median filter + 1%-99% outlier clamping so PromptDA's internal [min,max] keeps full dynamic range
+    // Light 3x3 median filter + outlier clamping (preserve d_far cleanly on explicit sky cells)
     cv::Mat clean;
     cv::medianBlur(low, clean, 3);
-    std::vector<float> vals;
-    vals.reserve(static_cast<size_t>(promptH) * promptW);
-    for (int y = 0; y < promptH; ++y) {
-        const float* cptr = clean.ptr<float>(y);
-        for (int x = 0; x < promptW; ++x) {
-            if (cptr[x] > 0.1f && std::isfinite(cptr[x])) vals.push_back(cptr[x]);
+    for (int py = 0; py < promptH; ++py) {
+        float* cptr = clean.ptr<float>(py);
+        const uint8_t* sky_ptr = low_sky.ptr<uint8_t>(py);
+        for (int px = 0; px < promptW; ++px) {
+            if (sky_ptr[px] > 0) {
+                cptr[px] = d_far;
+            }
         }
     }
-    if (vals.size() > 64) {
-        size_t i_lo = vals.size() / 100;
-        size_t i_hi = vals.size() - 1 - vals.size() / 100;
-        std::nth_element(vals.begin(), vals.begin() + i_lo, vals.end());
-        float d_lo = vals[i_lo];
-        std::nth_element(vals.begin(), vals.begin() + i_hi, vals.end());
-        float d_hi = std::max(d_lo + 0.5f, vals[i_hi]);
-        cv::threshold(clean, clean, d_hi, d_hi, cv::THRESH_TRUNC);
-        clean = cv::max(clean, d_lo);
-    }
+    const float d_hi_clamp = std::max(d_far, d_hi_valid);
+    cv::threshold(clean, clean, d_hi_clamp, d_hi_clamp, cv::THRESH_TRUNC);
+    clean = cv::max(clean, d_lo_valid);
     return clean;
 }
 
@@ -286,9 +347,9 @@ cv::Mat DepthCompleter::alignMetricDepthRobust(const cv::Mat& predDepth, const c
     return aligned;
 }
 
-cv::Mat DepthCompleter::complete(const cv::Mat& rgbImage, const cv::Mat& depthImage) {
+cv::Mat DepthCompleter::complete(const cv::Mat& rgbImage, const cv::Mat& depthImage, const cv::Mat& skyMask) {
     if (mIsPromptDA) {
-        prepareInputsPromptDA(rgbImage, depthImage);
+        prepareInputsPromptDA(rgbImage, depthImage, skyMask);
     } else {
         prepareInputsSPNet(rgbImage, depthImage);
     }
@@ -514,7 +575,8 @@ void DepthCompleter::prepareInputsSPNet(const cv::Mat& rgbImage, const cv::Mat& 
 #endif
 }
 
-void DepthCompleter::prepareInputsPromptDA(const cv::Mat& rgbImage, const cv::Mat& depthImage) {
+void DepthCompleter::prepareInputsPromptDA(const cv::Mat& rgbImage, const cv::Mat& depthImage,
+                                           const cv::Mat& skyMask) {
 #if NV_TENSORRT_MAJOR >= 10
     cv::Mat rgb_resized = rgbImage;
     if (rgb_resized.type() != CV_32FC3) {
@@ -531,7 +593,7 @@ void DepthCompleter::prepareInputsPromptDA(const cv::Mat& rgbImage, const cv::Ma
     }
     cv::split(rgb_resized, rgbChannels);
 
-    cv::Mat dense_prompt = buildDensePromptDepth(depthImage, mPromptH, mPromptW);
+    cv::Mat dense_prompt = buildDensePromptDepth(depthImage, mPromptH, mPromptW, skyMask);
     if (!dense_prompt.isContinuous()) {
         dense_prompt = dense_prompt.clone();
     }

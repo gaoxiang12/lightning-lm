@@ -44,12 +44,16 @@ struct GaussianRasterizationSettings
         bool prefiltered,
         bool debug,
         bool no_color,
-        float lambda_erank)
+        float lambda_erank,
+        bool use_mip_filter = false,
+        torch::Tensor freespace_cut_depth = torch::Tensor(),
+        bool track_max_weight = false)
         : image_height_(image_height), image_width_(image_width), tanfovx_(tanfovx), tanfovy_(tanfovy),
           limx_neg_(limx_neg), limx_pos_(limx_pos), limy_neg_(limy_neg), limy_pos_(limy_pos),
           bg_(bg), scale_modifier_(scale_modifier), viewmatrix_(viewmatrix), projmatrix_(projmatrix),
           sh_degree_(sh_degree), campos_(campos), prefiltered_(prefiltered), debug_(debug), 
-          no_color_(no_color), lambda_erank_(lambda_erank)
+          no_color_(no_color), lambda_erank_(lambda_erank), use_mip_filter_(use_mip_filter),
+          freespace_cut_depth_(freespace_cut_depth), track_max_weight_(track_max_weight)
     {}
 
     int image_height_;
@@ -70,6 +74,9 @@ struct GaussianRasterizationSettings
     bool debug_;
     bool no_color_;
     float lambda_erank_;
+    bool use_mip_filter_;
+    torch::Tensor freespace_cut_depth_;
+    bool track_max_weight_;
 };
 
 class GaussianRasterizerFunction : public torch::autograd::Function<GaussianRasterizerFunction>
@@ -99,7 +106,7 @@ public:
     GaussianRasterizer(GaussianRasterizationSettings& raster_settings)
         : raster_settings_(raster_settings){}
 
-    std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> forward(
+    std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> forward(
         torch::Tensor means3D,
         torch::Tensor means2D,
         torch::Tensor opacities,

@@ -18,12 +18,14 @@ class DepthCompleter {
     ~DepthCompleter();
 
     /// rgbImage: CV_32FC3 RGB in [0, 1]; depthImage: CV_32FC1 metric depth in meters (0 = invalid)
-    cv::Mat complete(const cv::Mat& rgbImage, const cv::Mat& depthImage);
+    /// Optional skyMask: CV_8UC1 (>0 = sky) prevents near-range LiDAR Voronoi bleed into sky regions.
+    cv::Mat complete(const cv::Mat& rgbImage, const cv::Mat& depthImage, const cv::Mat& skyMask = cv::Mat());
 
     bool isPromptDA() const { return mIsPromptDA; }
 
-    /// Build a hole-free low-resolution metric prompt depth map for PromptDA (min-pooling + Voronoi nearest fill)
-    static cv::Mat buildDensePromptDepth(const cv::Mat& depthImage, int promptH, int promptW);
+    /// Build a hole-free low-resolution metric prompt depth map for PromptDA (min-pooling + bounded Voronoi + sky far-fill)
+    static cv::Mat buildDensePromptDepth(const cv::Mat& depthImage, int promptH, int promptW,
+                                         const cv::Mat& skyMask = cv::Mat());
 
     /// Edge-preserving robust metric alignment (IRLS Huber affine + low-freq residual correction)
     static cv::Mat alignMetricDepthRobust(const cv::Mat& predDepth, const cv::Mat& sparseDepth);
@@ -46,7 +48,7 @@ class DepthCompleter {
     void allocateBuffers();
     size_t volume(const nvinfer1::Dims& dims);
     void prepareInputsSPNet(const cv::Mat& rgbImage, const cv::Mat& depthImage);
-    void prepareInputsPromptDA(const cv::Mat& rgbImage, const cv::Mat& depthImage);
+    void prepareInputsPromptDA(const cv::Mat& rgbImage, const cv::Mat& depthImage, const cv::Mat& skyMask = cv::Mat());
     cv::Mat processOutput();
 
     Logger mLogger;

@@ -48,11 +48,47 @@ struct GSParams {
     double rotation_lr = 0.001;
     double lambda_dssim = 0.2;
     bool optimize_depth = true;
-    double lambda_depth = 0.005;
+    double lambda_depth = 0.015;
+    double lambda_lidar_depth = 0.08;
+    double lambda_distortion = 0.005;
+    double lambda_freespace = 0.05;
+    double freespace_margin = 0.25;
+    double lambda_sh_reg = 0.002;
+    double lambda_free_opacity = 0.0005;
+    bool use_mip_filter = true;
+    double mip_3d_filter_scale = 0.15;
+    bool use_abs_grad = true;
+    double abs_grad_thresh = 0.00048;
+    bool prune_single_view_free = true;
+    bool blur_downweight = true;
+    int calib_prepass_views = 1500;
+    bool ndt_completion_mv_check = true;
+    bool mask_sky = false;
+    bool mask_dynamic = true;
+    double lambda_sky_empty = 0.05;
+    int sky_empty_erode_px = 2;
+    double max_gaussian_scale = 0.80;
+    double max_gaussian_aspect = 45.0;
+    bool use_sam3_masks = false;
+    bool sam3_mask_test_views = true;
+    std::string sam3_python_bin = "/data/gaoxiang/Code/starVLA/.venv-sam3/bin/python";
+    std::string sam3_script_path = "./scripts/sam3_mask_worker.py";
+    std::string sam3_weights_path = "/data/gaoxiang/Code/starVLA/playground/Pretrained/sam3";
+    std::string sam3_sky_prompts = "sky";
+    std::string sam3_dyn_prompts = "person";
+    int sam3_batch_size = 8;
     bool iteration_decay = false;
 
     bool apply_exposure = false;
     double exposure_lr = 0.001;
+    bool use_bilateral_grid = false;
+    int bilagrid_x = 12;
+    int bilagrid_y = 8;
+    int bilagrid_w = 8;
+    double bilagrid_lr = 0.005;
+    double bilagrid_tv_weight = 0.05;
+    double bilagrid_temp_weight = 0.05;
+    double bilagrid_id_weight = 0.01;
     int skybox_points_num = 0;
     int skybox_radius = 1000;
 
@@ -73,6 +109,9 @@ struct GSParams {
     bool ndt_add_completion_free_gs = true;
     bool ndt_use_map_depth = true;               // true: 离线 5cm 全局地图防穿墙投影喂给 PromptDA; false: 旧在线滑窗稀疏深度
     double ndt_completion_max_depth = 35.0;
+    double ndt_ego_clear_radius = 0.45;          // 轨迹走廊自车/动态残影水平清理半径 (m), <=0 关闭
+    double ndt_ego_clear_z_min = -0.25;          // 相对相机高度下界 (m)
+    double ndt_ego_clear_z_max = 0.70;           // 相对相机高度上界 (m)
     int offline_total_iters = 5000;
     double offline_min_passes_per_view = 55.0;   // <= 0: disable auto-scaling; > 0: guarantee at least K passes/view
     int offline_max_total_iters = 150000;        // <= 0: unlimited ceiling on total view renders
@@ -156,10 +195,46 @@ struct GSParams {
         if (gs["lambda_dssim"]) lambda_dssim = gs["lambda_dssim"].as<double>();
         if (gs["optimize_depth"]) optimize_depth = gs["optimize_depth"].as<bool>();
         if (gs["lambda_depth"]) lambda_depth = gs["lambda_depth"].as<double>();
+        if (gs["lambda_lidar_depth"]) lambda_lidar_depth = gs["lambda_lidar_depth"].as<double>();
+        if (gs["lambda_distortion"]) lambda_distortion = gs["lambda_distortion"].as<double>();
+        if (gs["lambda_freespace"]) lambda_freespace = gs["lambda_freespace"].as<double>();
+        if (gs["freespace_margin"]) freespace_margin = gs["freespace_margin"].as<double>();
+        if (gs["lambda_sh_reg"]) lambda_sh_reg = gs["lambda_sh_reg"].as<double>();
+        if (gs["lambda_free_opacity"]) lambda_free_opacity = gs["lambda_free_opacity"].as<double>();
+        if (gs["use_mip_filter"]) use_mip_filter = gs["use_mip_filter"].as<bool>();
+        if (gs["mip_3d_filter_scale"]) mip_3d_filter_scale = gs["mip_3d_filter_scale"].as<double>();
+        if (gs["use_abs_grad"]) use_abs_grad = gs["use_abs_grad"].as<bool>();
+        if (gs["abs_grad_thresh"]) abs_grad_thresh = gs["abs_grad_thresh"].as<double>();
+        if (gs["prune_single_view_free"]) prune_single_view_free = gs["prune_single_view_free"].as<bool>();
+        if (gs["blur_downweight"]) blur_downweight = gs["blur_downweight"].as<bool>();
+        if (gs["calib_prepass_views"]) calib_prepass_views = gs["calib_prepass_views"].as<int>();
+        if (gs["ndt_completion_mv_check"]) ndt_completion_mv_check = gs["ndt_completion_mv_check"].as<bool>();
+        if (gs["mask_sky"]) mask_sky = gs["mask_sky"].as<bool>();
+        if (gs["mask_dynamic"]) mask_dynamic = gs["mask_dynamic"].as<bool>();
+        if (gs["lambda_sky_empty"]) lambda_sky_empty = gs["lambda_sky_empty"].as<double>();
+        if (gs["sky_empty_erode_px"]) sky_empty_erode_px = gs["sky_empty_erode_px"].as<int>();
+        if (gs["max_gaussian_scale"]) max_gaussian_scale = gs["max_gaussian_scale"].as<double>();
+        if (gs["max_gaussian_aspect"]) max_gaussian_aspect = gs["max_gaussian_aspect"].as<double>();
+        if (gs["use_sam3_masks"]) use_sam3_masks = gs["use_sam3_masks"].as<bool>();
+        if (gs["sam3_mask_test_views"]) sam3_mask_test_views = gs["sam3_mask_test_views"].as<bool>();
+        if (gs["sam3_python_bin"]) sam3_python_bin = gs["sam3_python_bin"].as<std::string>();
+        if (gs["sam3_script_path"]) sam3_script_path = gs["sam3_script_path"].as<std::string>();
+        if (gs["sam3_weights_path"]) sam3_weights_path = gs["sam3_weights_path"].as<std::string>();
+        if (gs["sam3_sky_prompts"]) sam3_sky_prompts = gs["sam3_sky_prompts"].as<std::string>();
+        if (gs["sam3_dyn_prompts"]) sam3_dyn_prompts = gs["sam3_dyn_prompts"].as<std::string>();
+        if (gs["sam3_batch_size"]) sam3_batch_size = gs["sam3_batch_size"].as<int>();
         if (gs["iteration_decay"]) iteration_decay = gs["iteration_decay"].as<bool>();
 
         if (gs["apply_exposure"]) apply_exposure = gs["apply_exposure"].as<bool>();
         if (gs["exposure_lr"]) exposure_lr = gs["exposure_lr"].as<double>();
+        if (gs["use_bilateral_grid"]) use_bilateral_grid = gs["use_bilateral_grid"].as<bool>();
+        if (gs["bilagrid_x"]) bilagrid_x = gs["bilagrid_x"].as<int>();
+        if (gs["bilagrid_y"]) bilagrid_y = gs["bilagrid_y"].as<int>();
+        if (gs["bilagrid_w"]) bilagrid_w = gs["bilagrid_w"].as<int>();
+        if (gs["bilagrid_lr"]) bilagrid_lr = gs["bilagrid_lr"].as<double>();
+        if (gs["bilagrid_tv_weight"]) bilagrid_tv_weight = gs["bilagrid_tv_weight"].as<double>();
+        if (gs["bilagrid_temp_weight"]) bilagrid_temp_weight = gs["bilagrid_temp_weight"].as<double>();
+        if (gs["bilagrid_id_weight"]) bilagrid_id_weight = gs["bilagrid_id_weight"].as<double>();
         if (gs["skybox_points_num"]) skybox_points_num = gs["skybox_points_num"].as<int>();
         if (gs["skybox_radius"]) skybox_radius = gs["skybox_radius"].as<int>();
 
@@ -179,6 +254,9 @@ struct GSParams {
         if (gs["ndt_add_completion_free_gs"]) ndt_add_completion_free_gs = gs["ndt_add_completion_free_gs"].as<bool>();
         if (gs["ndt_use_map_depth"]) ndt_use_map_depth = gs["ndt_use_map_depth"].as<bool>();
         if (gs["ndt_completion_max_depth"]) ndt_completion_max_depth = gs["ndt_completion_max_depth"].as<double>();
+        if (gs["ndt_ego_clear_radius"]) ndt_ego_clear_radius = gs["ndt_ego_clear_radius"].as<double>();
+        if (gs["ndt_ego_clear_z_min"]) ndt_ego_clear_z_min = gs["ndt_ego_clear_z_min"].as<double>();
+        if (gs["ndt_ego_clear_z_max"]) ndt_ego_clear_z_max = gs["ndt_ego_clear_z_max"].as<double>();
         if (gs["offline_total_iters"]) offline_total_iters = gs["offline_total_iters"].as<int>();
         if (gs["offline_min_passes_per_view"])
             offline_min_passes_per_view = gs["offline_min_passes_per_view"].as<double>();

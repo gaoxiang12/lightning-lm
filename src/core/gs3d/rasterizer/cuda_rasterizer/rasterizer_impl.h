@@ -59,6 +59,10 @@ namespace CudaRasterizer
 		char * bucket_count_scanning_space;
 		float* pixel_colors;
 		float* pixel_depth;
+		float* pixel_final_T;
+		float* pixel_B_tot;
+		float* pixel_dist;
+		float* pixel_freespace;
 		uint32_t* max_contrib;
 
 		size_t scan_size;
@@ -91,6 +95,8 @@ namespace CudaRasterizer
 		float *T;
 		float *ar;
 		float *ad;
+		float *am;
+		float *adist;
 		static SampleState fromChunk(char*& chunk, size_t C);
 	};
 

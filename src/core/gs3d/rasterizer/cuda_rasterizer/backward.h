@@ -35,6 +35,7 @@ namespace BACKWARD
 		const uint32_t* per_bucket_tile_offset,
 		const uint32_t* bucket_to_tile,
 		const float* sampled_T, const float* sampled_ar, const float* sampled_ad,
+		const float* sampled_am, const float* sampled_adist,
 		const float* bg_color,
 		const float2* means2D,
 		const float* depths,
@@ -44,9 +45,16 @@ namespace BACKWARD
 		const uint32_t* max_contrib,
 		const float* pixel_colors,
 		const float* pixel_depth,
+		const float* pixel_final_T,
+		const float* pixel_B_tot,
+		const float* pixel_dist,
+		const float* pixel_freespace,
+		const float* freespace_cut_depth,
 		const float* dL_dpixels,
 		const float* dL_dpix_depth,
 		const float* dL_dpix_T_term,
+		const float* dL_dpix_dist,
+		const float* dL_dpix_freespace,
 		float3* dL_dmean2D,
 		float4* dL_dconic2D,
 		float* dL_dopacity,
@@ -62,6 +70,7 @@ namespace BACKWARD
 		const bool* clamped,
 		const glm::vec3* scales,
 		const glm::vec4* rotations,
+		const float* opacities,
 		const float scale_modifier,
 		const float* cov3Ds,
 		const float* view,
@@ -75,6 +84,7 @@ namespace BACKWARD
 		const glm::vec3* campos,
 		const float3* dL_dmean2D,
 		const float* dL_dconics,
+		float* dL_dopacity,
 		glm::vec3* dL_dmeans,
 		float* dL_dcolor,
 		float* dL_ddepth,
@@ -83,7 +93,8 @@ namespace BACKWARD
 		float* dL_dsh,
 		glm::vec3* dL_dscale,
 		glm::vec4* dL_drot,
-		const float lambda_erank);
+		const float lambda_erank,
+		const bool use_mip_filter = false);
 }
 
 #endif

@@ -118,11 +118,15 @@ public:
     Eigen::Vector3d t_kf_cam_ = Eigen::Vector3d::Zero();
     Eigen::Matrix<double, 6, 1> cam_twist_6d_ = Eigen::Matrix<double, 6, 1>::Zero();
     torch::Tensor exposure_3x4_;
+    torch::Tensor bilateral_grid_;  // Per-frame 3D Bilateral Grid [12, G_l, G_h, G_w] (stored on CPU after baking)
 
     int image_width_;              
     int image_height_;
     torch::Tensor original_image_;
     torch::Tensor original_depth_;
+    torch::Tensor lidar_depth_;     // Metric 5cm LiDAR map/planar depth [H, W] (0 = invalid)
+    torch::Tensor sky_mask_;        // Outdoor sky mask [H, W] float32 (1 = sky, 0 = scene)
+    torch::Tensor dynamic_mask_;    // Dynamic object/pedestrian mask [H, W] float32 (1 = dynamic, 0 = static)
           
     float fx_;
     float fy_;

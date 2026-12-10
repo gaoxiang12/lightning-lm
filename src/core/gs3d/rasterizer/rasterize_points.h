@@ -22,7 +22,7 @@
 #include <tuple>
 #include <string>
 	
-std::tuple<int, int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+std::tuple<int, int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 RasterizeGaussiansCUDA(
 	const torch::Tensor& background,
 	const torch::Tensor& means3D,
@@ -47,7 +47,10 @@ RasterizeGaussiansCUDA(
 	const int degree,
 	const torch::Tensor& campos,
 	const bool prefiltered,
-	const bool debug, const bool no_color = false, const bool save_for_backward = true);
+	const bool debug, const bool no_color = false, const bool save_for_backward = true,
+	const bool use_mip_filter = false,
+	const torch::Tensor& freespace_cut_depth = torch::Tensor(),
+	const bool track_max_weight = false);
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 RasterizeGaussiansBackwardCUDA(
@@ -81,7 +84,12 @@ RasterizeGaussiansBackwardCUDA(
 	const torch::Tensor& sampleBuffer,
 	const float lambda_erank,
 	const bool debug,
-	const torch::Tensor& dL_dout_final_T_scaled = torch::Tensor());
+	const torch::Tensor& dL_dout_final_T_scaled = torch::Tensor(),
+	const torch::Tensor& opacity = torch::Tensor(),
+	const bool use_mip_filter = false,
+	const torch::Tensor& dL_dout_distortion = torch::Tensor(),
+	const torch::Tensor& dL_dout_freespace = torch::Tensor(),
+	const torch::Tensor& freespace_cut_depth = torch::Tensor());
 
 void adamUpdate(
 	torch::Tensor &param,

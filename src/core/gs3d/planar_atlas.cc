@@ -47,7 +47,8 @@ float PlanarAtlas::TotalAreaM2() const {
     return s;
 }
 
-bool PlanarAtlas::BuildFromNDT(const NDTAnchorMap& ndt_map, const PlanarAtlasOptions& opt) {
+bool PlanarAtlas::BuildFromNDT(const NDTAnchorMap& ndt_map, const PlanarAtlasOptions& opt,
+                               const std::vector<Eigen::Vector3d>& cam_positions) {
     auto t0 = std::chrono::steady_clock::now();
     opt_ = opt;
     planes_.clear();
@@ -125,6 +126,7 @@ bool PlanarAtlas::BuildFromNDT(const NDTAnchorMap& ndt_map, const PlanarAtlasOpt
                         if (std::abs(nu.dot(diff)) > opt_.merge_dist_m || std::abs(nv.dot(diff)) > opt_.merge_dist_m)
                             continue;
                         if (std::abs(seed_n.dot(p_mu[v] - seed_mu)) > opt_.merge_dist_m * 1.8) continue;
+                        if (opt_.max_plane_span_m > 0.0 && (p_mu[v] - seed_mu).norm() > opt_.max_plane_span_m) continue;
                         visited[v] = 1;
                         q.push(v);
                         members.push_back(v);
@@ -197,7 +199,26 @@ bool PlanarAtlas::BuildFromNDT(const NDTAnchorMap& ndt_map, const PlanarAtlasOpt
         double rms = std::sqrt(sq_err / static_cast<double>(mpts.size()));
         if (rms > opt_.max_rms_m) continue;
 
-        bool is_ground = (std::abs(g_n.z()) > 0.85) && (g_mu.z() < 0.8);
+        bool is_ground = false;
+        if (std::abs(g_n.z()) > 0.85) {
+            if (!cam_positions.empty()) {
+                double best_d2 = std::numeric_limits<double>::max();
+                double ref_cam_z = g_mu.z() + 1.0;
+                for (const auto& cp : cam_positions) {
+                    double dx = cp.x() - g_mu.x();
+                    double dy = cp.y() - g_mu.y();
+                    double d2 = dx * dx + dy * dy;
+                    if (d2 < best_d2) {
+                        best_d2 = d2;
+                        ref_cam_z = cp.z();
+                    }
+                }
+                // Ground lies below the nearby camera trajectory (adapts to slopes, hills, and elevated plazas)
+                is_ground = (g_mu.z() < ref_cam_z + 0.30) && (g_mu.z() > ref_cam_z - 5.0);
+            } else {
+                is_ground = (g_mu.z() < 0.8);
+            }
+        }
         std::string kind = is_ground ? "ground" : (std::abs(g_n.z()) < 0.35 ? "wall" : "other");
         if (!opt_.include_walls && kind != "ground") continue;
 
@@ -288,6 +309,37 @@ void PlanarAtlas::PackAtlasAndUploadGPU() {
         max_w = std::max(max_w, p.W_tex + 2 * pad);
         total_area += static_cast<double>(p.W_tex + 2 * pad) * static_cast<double>(p.H_tex + 2 * pad);
     }
+
+    // Automatic outdoor atlas budget guard: cap single canvas to ~5120x5120 isotropically so huge campuses never OOM
+    constexpr double kMaxAtlasCanvasDim = 5120.0;
+    const double est_dim = std::sqrt(total_area * 1.25);
+    if (est_dim > kMaxAtlasCanvasDim) {
+        const double inv_s = est_dim / kMaxAtlasCanvasDim;
+        LOG(INFO) << "[PlanarAtlas] Auto-scaling atlas texel size by " << std::fixed << std::setprecision(2) << inv_s
+                  << "x to stay within " << static_cast<int>(kMaxAtlasCanvasDim) << "px canvas budget";
+        max_w = 2048;
+        total_area = 0.0;
+        for (auto& p : planes_) {
+            int rw = std::max(1, static_cast<int>(std::round(static_cast<double>(p.W_tex) / inv_s)));
+            int rh = std::max(1, static_cast<int>(std::round(static_cast<double>(p.H_tex) / inv_s)));
+            int new_w = roundUp16(std::max(16, rw));
+            int new_h = roundUp16(std::max(16, rh));
+            cv::Mat resized;
+            cv::resize(p.occ_mask, resized, cv::Size(rw, rh), 0, 0, cv::INTER_AREA);
+            cv::threshold(resized, resized, 1, 255, cv::THRESH_BINARY);
+            cv::Mat padded = cv::Mat::zeros(new_h, new_w, CV_8UC1);
+            resized.copyTo(padded(cv::Rect(0, 0, rw, rh)));
+            p.occ_mask = std::move(padded);
+            p.texel_size = static_cast<float>(p.texel_size * inv_s);
+            p.W_tex = new_w;
+            p.H_tex = new_h;
+            p.u_max = p.u_min + p.W_tex * p.texel_size;
+            p.v_max = p.v_min + p.H_tex * p.texel_size;
+            max_w = std::max(max_w, p.W_tex + 2 * pad);
+            total_area += static_cast<double>(p.W_tex + 2 * pad) * static_cast<double>(p.H_tex + 2 * pad);
+        }
+        std::sort(order.begin(), order.end(), [&](int a, int b) { return planes_[a].H_tex > planes_[b].H_tex; });
+    }
     W_a_ = roundUp16(std::max(max_w, static_cast<int>(std::ceil(std::sqrt(total_area * 1.25)))));
 
     int cur_x = 0, cur_y = 0, shelf_h = 0;
@@ -359,6 +411,7 @@ void PlanarAtlas::PackAtlasAndUploadGPU() {
     tex_coarse_ = torch::full({1, 3, std::max(4, H_a_ / 4), std::max(4, W_a_ / 4)}, 0.45f, gpu_f32).requires_grad_(true);
     tex_fine_ = torch::zeros({1, 3, H_a_, W_a_}, gpu_f32).requires_grad_(true);
     sh1_atlas_ = torch::zeros({1, 9, std::max(4, H_a_ / 16), std::max(4, W_a_ / 16)}, gpu_f32).requires_grad_(true);
+    ResetOptimizerState();
 }
 
 void PlanarAtlas::UploadOccupancyToGPU() {
@@ -471,32 +524,108 @@ std::pair<torch::Tensor, torch::Tensor> PlanarAtlas::CompositeHybrid(
 
 torch::Tensor PlanarAtlas::TvLoss() const {
     auto m = atlas_occ_f32_gpu_;
-    auto dx = torch::abs(tex_fine_.index({torch::indexing::Slice(), torch::indexing::Slice(), torch::indexing::Slice(),
-                                          torch::indexing::Slice(1, torch::indexing::None)}) -
-                         tex_fine_.index({torch::indexing::Slice(), torch::indexing::Slice(), torch::indexing::Slice(),
-                                          torch::indexing::Slice(0, -1)})) *
+    auto dx = (tex_fine_.index({torch::indexing::Slice(), torch::indexing::Slice(), torch::indexing::Slice(),
+                                torch::indexing::Slice(1, torch::indexing::None)}) -
+               tex_fine_.index({torch::indexing::Slice(), torch::indexing::Slice(), torch::indexing::Slice(),
+                                torch::indexing::Slice(0, -1)}))
+                  .pow(2) *
               (m.index({torch::indexing::Slice(), torch::indexing::Slice(), torch::indexing::Slice(),
                         torch::indexing::Slice(1, torch::indexing::None)}) *
                m.index({torch::indexing::Slice(), torch::indexing::Slice(), torch::indexing::Slice(),
                         torch::indexing::Slice(0, -1)}));
-    auto dy = torch::abs(tex_fine_.index({torch::indexing::Slice(), torch::indexing::Slice(),
-                                          torch::indexing::Slice(1, torch::indexing::None), torch::indexing::Slice()}) -
-                         tex_fine_.index({torch::indexing::Slice(), torch::indexing::Slice(),
-                                          torch::indexing::Slice(0, -1), torch::indexing::Slice()})) *
+    auto dy = (tex_fine_.index({torch::indexing::Slice(), torch::indexing::Slice(),
+                                torch::indexing::Slice(1, torch::indexing::None), torch::indexing::Slice()}) -
+               tex_fine_.index({torch::indexing::Slice(), torch::indexing::Slice(),
+                                torch::indexing::Slice(0, -1), torch::indexing::Slice()}))
+                  .pow(2) *
               (m.index({torch::indexing::Slice(), torch::indexing::Slice(),
                         torch::indexing::Slice(1, torch::indexing::None), torch::indexing::Slice()}) *
                m.index({torch::indexing::Slice(), torch::indexing::Slice(),
                         torch::indexing::Slice(0, -1), torch::indexing::Slice()}));
     auto denom = m.sum().clamp_min(1.0f) * 3.0f;
-    return (dx.sum() + dy.sum()) / denom + 0.04f * sh1_atlas_.pow(2).mean();
+    return (dx.sum() + dy.sum()) / denom + 0.25f * sh1_atlas_.pow(2).mean();
 }
 
 void PlanarAtlas::ClampParams() {
     if (!valid_) return;
     torch::NoGradGuard no_grad;
     tex_coarse_.clamp_(0.0f, 1.0f);
-    tex_fine_.clamp_(-0.45f, 0.45f);
-    sh1_atlas_.clamp_(-0.20f, 0.20f);
+    tex_fine_.clamp_(-0.25f, 0.25f);
+    sh1_atlas_.clamp_(-0.06f, 0.06f);
+}
+
+void PlanarAtlas::ResetOptimizerState() {
+    torch::NoGradGuard no_grad;
+    auto init_state = [](const torch::Tensor& p, MaskedAdamState& st) {
+        if (!p.defined()) return;
+        st.m = torch::zeros_like(p);
+        st.v = torch::zeros_like(p);
+        st.step = torch::zeros({1, 1, p.size(2), p.size(3)}, p.options());
+    };
+    init_state(tex_coarse_, opt_coarse_);
+    init_state(tex_fine_, opt_fine_);
+    init_state(sh1_atlas_, opt_sh1_);
+}
+
+void PlanarAtlas::StepMaskedAdam(double lr_mult, bool update_sh1) {
+    if (!valid_) return;
+    torch::NoGradGuard no_grad;
+
+    constexpr float kBeta1 = 0.9f;
+    constexpr float kBeta2 = 0.999f;
+    constexpr float kEps = 1e-5f;
+
+    auto step_one = [](torch::Tensor& param, MaskedAdamState& st, float lr) {
+        if (!param.defined() || !param.grad().defined() || lr <= 0.0f) return;
+        auto g = param.grad();
+        // Couple RGB/SH channels per texel: only update texels actually observed in the current view/batch
+        auto active = (g.abs().sum(1, /*keepdim=*/true) > 1e-12f);
+        if (!active.any().item<bool>()) {
+            param.mutable_grad().zero_();
+            return;
+        }
+        auto af = active.to(param.dtype());
+        st.step.add_(af);
+        st.m.mul_(1.0f - (1.0f - kBeta1) * af).add_(g * ((1.0f - kBeta1) * af));
+        st.v.mul_(1.0f - (1.0f - kBeta2) * af).add_(g * g * ((1.0f - kBeta2) * af));
+        auto s_clamped = st.step.clamp_min(1.0f);
+        auto bc1 = 1.0f - torch::pow(kBeta1, s_clamped);
+        auto bc2 = 1.0f - torch::pow(kBeta2, s_clamped);
+        auto m_hat = st.m / bc1;
+        auto v_hat = st.v / bc2;
+        param.sub_(lr * af * m_hat / (v_hat.sqrt() + kEps));
+        param.mutable_grad().zero_();
+    };
+
+    const float lr_c = static_cast<float>(opt_.atlas_lr * lr_mult);
+    const float lr_f = static_cast<float>(opt_.atlas_lr * 0.45 * lr_mult);
+    const float lr_s = static_cast<float>(opt_.atlas_lr * 0.15 * lr_mult);
+
+    step_one(tex_coarse_, opt_coarse_, lr_c);
+    step_one(tex_fine_, opt_fine_, lr_f);
+    if (update_sh1) {
+        step_one(sh1_atlas_, opt_sh1_, lr_s);
+    } else if (sh1_atlas_.defined() && sh1_atlas_.grad().defined()) {
+        sh1_atlas_.mutable_grad().zero_();
+    }
+
+    // Explicit unconditionally-stable proximal Laplacian smoothing + gentle L2 shrinkage on tex_fine & sh1
+    // (Replaces global L1 TV inside dense Adam, which previously caused +/-lr RGB checkerboard/rainbow divergence)
+    if (opt_.tv_weight > 0.0 && tex_fine_.defined() && atlas_occ_f32_gpu_.defined()) {
+        namespace F = torch::nn::functional;
+        const float alpha_lap = std::clamp(static_cast<float>(opt_.tv_weight * 2.5), 0.0f, 0.04f);
+        auto pad = F::pad(tex_fine_, F::PadFuncOptions({1, 1, 1, 1}).mode(torch::kReplicate));
+        auto lap = 0.25f * (pad.slice(2, 0, -2).slice(3, 1, -1) + pad.slice(2, 2).slice(3, 1, -1) +
+                            pad.slice(2, 1, -1).slice(3, 0, -2) + pad.slice(2, 1, -1).slice(3, 2)) -
+                   tex_fine_;
+        tex_fine_.add_(alpha_lap * lap * atlas_occ_f32_gpu_);
+        tex_fine_.mul_(0.9992f);
+    }
+    if (update_sh1 && sh1_atlas_.defined()) {
+        sh1_atlas_.mul_(0.996f);
+    }
+
+    ClampParams();
 }
 
 std::shared_ptr<torch::optim::Adam> PlanarAtlas::CreateOptimizer(double lr_scale) {
@@ -548,12 +677,20 @@ void PlanarAtlas::WarmStartAndAutoPunch(const std::vector<std::shared_ptr<Camera
             auto gt_img = cam->original_image_.to(torch::kCUDA, /*non_blocking=*/true).clamp(0.0f, 1.0f);
             gt_imgs_gpu[i] = gt_img;
 
-            // Use aligned depth supervision (if available) to exclude obvious foreground objects from warm-start
+            // Use aligned depth supervision & SAM3 dynamic mask to exclude foreground objects/pedestrians from warm-start
             auto hit_b = hits[i].hit_mask > 0.5f;
             if (cam->original_depth_.defined() && cam->original_depth_.numel() == cam->image_width_ * cam->image_height_) {
                 auto gt_d = cam->original_depth_.to(torch::kCUDA, /*non_blocking=*/true).view({cam->image_height_, cam->image_width_});
                 auto not_fg_occ = (gt_d <= 0.1f) | (gt_d >= hits[i].depth - 0.35f);
                 hit_b = hit_b & not_fg_occ;
+            }
+            if (cam->sky_mask_.defined() && cam->sky_mask_.numel() == cam->image_width_ * cam->image_height_) {
+                auto sky_m = cam->sky_mask_.to(torch::kCUDA, /*non_blocking=*/true).view({cam->image_height_, cam->image_width_});
+                hit_b = hit_b & (sky_m < 0.5f);
+            }
+            if (cam->dynamic_mask_.defined() && cam->dynamic_mask_.numel() == cam->image_width_ * cam->image_height_) {
+                auto dyn_m = cam->dynamic_mask_.to(torch::kCUDA, /*non_blocking=*/true).view({cam->image_height_, cam->image_width_});
+                hit_b = hit_b & (dyn_m < 0.5f);
             }
             unocc_masks[i] = hit_b.to(torch::kFloat32);
 
@@ -574,18 +711,21 @@ void PlanarAtlas::WarmStartAndAutoPunch(const std::vector<std::shared_ptr<Camera
             }
         }
 
-        auto avg = torch::where(init_w > 1e-4f, init_sum / init_w.clamp_min(1e-4f),
-                                torch::full_like(init_sum, 0.45f));
-        auto avg_2d = avg.view({1, 3, H_a_, W_a_});
-        auto coarse_init = torch::nn::functional::interpolate(
-            avg_2d, torch::nn::functional::InterpolateFuncOptions()
-                        .size(std::vector<int64_t>{tex_coarse_.size(2), tex_coarse_.size(3)})
-                        .mode(torch::kArea));
-        tex_coarse_.copy_(coarse_init);
+        // Downsample weighted sum and weight separately so unobserved 0.45 padding never bleeds into observed borders
+        auto sum_2d = init_sum.view({1, 3, H_a_, W_a_});
+        auto w_2d = init_w.view({1, 1, H_a_, W_a_});
+        auto coarse_size = std::vector<int64_t>{tex_coarse_.size(2), tex_coarse_.size(3)};
+        auto sum_c = torch::nn::functional::interpolate(
+            sum_2d, torch::nn::functional::InterpolateFuncOptions().size(coarse_size).mode(torch::kArea));
+        auto w_c = torch::nn::functional::interpolate(
+            w_2d, torch::nn::functional::InterpolateFuncOptions().size(coarse_size).mode(torch::kArea));
+        auto coarse_init = torch::where(w_c > 1e-5f, sum_c / w_c.clamp_min(1e-5f),
+                                        torch::full_like(sum_c, 0.45f));
+        tex_coarse_.copy_(coarse_init.clamp(0.0f, 1.0f));
     }
 
-    // 2. Fast Stage-1 warm-start optimization on unoccluded planar pixels
-    auto opt_warm = CreateOptimizer(1.4);
+    // 2. Fast Stage-1 warm-start optimization on unoccluded planar pixels (visibility-masked Adam, SH-1 frozen at 0)
+    ResetOptimizerState();
     std::vector<int> order(n_cams);
     std::iota(order.begin(), order.end(), 0);
     std::mt19937 rng(42);
@@ -598,13 +738,11 @@ void PlanarAtlas::WarmStartAndAutoPunch(const std::vector<std::shared_ptr<Camera
             if (denom.item<float>() < 100.0f) continue;
             auto c_pl = SampleRGB(hits[ci]);
             auto l1_p = (torch::abs(c_pl - gt_imgs_gpu[ci]) * mask.unsqueeze(0)).sum() / (denom * 3.0f);
-            auto loss = l1_p + static_cast<float>(opt_.tv_weight) * TvLoss();
-            opt_warm->zero_grad();
-            loss.backward();
-            opt_warm->step();
-            ClampParams();
+            l1_p.backward();
+            StepMaskedAdam(1.0, /*update_sh1=*/false);
         }
     }
+    ResetOptimizerState();
 
     // 3. Automatic High-Residual Glass / Parallax Hole-Punching on walls
     double punched_pct = 0.0;
