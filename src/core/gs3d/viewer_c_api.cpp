@@ -350,10 +350,79 @@ int gs3d_viewer_render(void* handle,
             cv::cvtColor(rgb_mat, dst, cv::COLOR_RGB2BGR);
         };
 
+        auto renderCyberDepthToBgr = [&](cv::Mat& dst) {
+            auto d_cpu = rendered_depth.squeeze(0).to(torch::kCPU).contiguous();
+            cv::Mat d_f32(H, W, CV_32FC1, d_cpu.data_ptr<float>());
+            cv::Mat d_norm(H, W, CV_8UC1);
+            float inv_d = 255.0f / std::max(1.0f, max_depth);
+            for (int y = 0; y < H; ++y) {
+                const float* src_row = d_f32.ptr<float>(y);
+                uint8_t* dst_row = d_norm.ptr<uint8_t>(y);
+                for (int x = 0; x < W; ++x) {
+                    float v = src_row[x];
+                    if (v <= 0.01f || !std::isfinite(v)) {
+                        dst_row[x] = 0;
+                    } else {
+                        float lin = std::clamp(v * inv_d / 255.0f, 0.0f, 1.0f);
+                        float near_v = std::pow(1.0f - lin, 1.35f);
+                        dst_row[x] = static_cast<uint8_t>(std::clamp(near_v * 254.0f + 1.0f, 1.0f, 255.0f));
+                    }
+                }
+            }
+            // Depth discontinuity edges for glowing 3D wireframe silhouettes
+            cv::Mat gx, gy, grad;
+            cv::Sobel(d_norm, gx, CV_16S, 1, 0, 3);
+            cv::Sobel(d_norm, gy, CV_16S, 0, 1, 3);
+            cv::Mat agx, agy;
+            cv::convertScaleAbs(gx, agx, 0.5);
+            cv::convertScaleAbs(gy, agy, 0.5);
+            cv::addWeighted(agx, 0.5, agy, 0.5, 0.0, grad);
+
+            dst.create(H, W, CV_8UC3);
+            for (int y = 0; y < H; ++y) {
+                const uint8_t* m_row = d_norm.ptr<uint8_t>(y);
+                const uint8_t* g_row = grad.ptr<uint8_t>(y);
+                cv::Vec3b* c_row = dst.ptr<cv::Vec3b>(y);
+                const float scan_mod = ((y & 3) == 0) ? 0.90f : 1.0f;
+                for (int x = 0; x < W; ++x) {
+                    uint8_t m = m_row[x];
+                    if (m == 0) {
+                        c_row[x] = cv::Vec3b(18, 12, 8);
+                        continue;
+                    }
+                    float t = static_cast<float>(m) / 255.0f;
+                    float b, g, r;
+                    if (t < 0.45f) {
+                        float s = t / 0.45f;
+                        b = 36.0f + s * (165.0f - 36.0f);
+                        g = 16.0f + s * (88.0f - 16.0f);
+                        r = 10.0f + s * (18.0f - 10.0f);
+                    } else if (t < 0.82f) {
+                        float s = (t - 0.45f) / 0.37f;
+                        b = 165.0f + s * (248.0f - 165.0f);
+                        g = 88.0f + s * (222.0f - 88.0f);
+                        r = 18.0f + s * (42.0f - 18.0f);
+                    } else {
+                        float s = (t - 0.82f) / 0.18f;
+                        b = 248.0f + s * (255.0f - 248.0f);
+                        g = 222.0f + s * (252.0f - 222.0f);
+                        r = 42.0f + s * (215.0f - 42.0f);
+                    }
+                    float e = std::min(1.0f, std::max(0.0f, (static_cast<float>(g_row[x]) - 10.0f) / 42.0f));
+                    b = std::min(255.0f, b * scan_mod + e * 145.0f);
+                    g = std::min(255.0f, g * scan_mod + e * 155.0f);
+                    r = std::min(255.0f, r * scan_mod + e * 110.0f);
+                    c_row[x] = cv::Vec3b(static_cast<uint8_t>(b), static_cast<uint8_t>(g), static_cast<uint8_t>(r));
+                }
+            }
+        };
+
         if (mode == 0 || mode == 3 || mode == 4) {
             renderRgbToBgr(out_bgr);
         } else if (mode == 1) {
             renderDepthToBgr(out_bgr);
+        } else if (mode == 5) {
+            renderCyberDepthToBgr(out_bgr);
         } else {
             // Split screen: left half RGB, right half Depth
             cv::Mat rgb_bgr, depth_bgr;

@@ -27,6 +27,11 @@ import aiohttp
 from aiohttp import web
 import cv2
 import numpy as np
+try:
+    from PIL import Image as _PILImage, ImageDraw as _PILDraw, ImageFont as _PILFont
+    _HAS_PIL = True
+except Exception:
+    _HAS_PIL = False
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -446,14 +451,556 @@ def _lerp_angle(a: float, b: float, t: float) -> float:
     return a + d * t
 
 
+def _ease_in_out_cubic(u: float) -> float:
+    u = max(0.0, min(1.0, u))
+    return 4.0 * u * u * u if u < 0.5 else 1.0 - ((-2.0 * u + 2.0) ** 3) / 2.0
+
+
+def _load_font(candidates: list[str], size: int):
+    if not _HAS_PIL:
+        return None
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                return _PILFont.truetype(path, size)
+            except Exception:
+                pass
+    try:
+        return _PILFont.load_default()
+    except Exception:
+        return None
+
+
+def _frosted_panel(img: np.ndarray, x: int, y: int, w: int, h: int,
+                   tint_bgr=(20, 13, 8), tint_alpha: float = 0.68,
+                   border_bgr=(190, 160, 45), border_alpha: float = 0.45,
+                   accent_left: bool = False, corner_len: int = 9):
+    """Apply real frosted-glass blur + dark obsidian tint + chamfered tech corner accents."""
+    H, W = img.shape[:2]
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(W, x + w), min(H, y + h)
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return
+    roi = img[y0:y1, x0:x1]
+    blurred = cv2.GaussianBlur(roi, (19, 19), 0)
+    tint = np.empty_like(blurred)
+    tint[:] = tint_bgr
+    cv2.addWeighted(tint, tint_alpha, blurred, 1.0 - tint_alpha, 0.0, roi)
+
+    # Subtle translucent perimeter border
+    ov = roi.copy()
+    cv2.rectangle(ov, (0, 0), (x1 - x0 - 1, y1 - y0 - 1), border_bgr, 1, cv2.LINE_AA)
+    cv2.addWeighted(ov, border_alpha, roi, 1.0 - border_alpha, 0.0, roi)
+
+    # Crisp luminous tech corner brackets
+    cl = min(corner_len, (x1 - x0) // 3, (y1 - y0) // 3)
+    c_hi = (255, 232, 70)  # electric cyan (BGR)
+    cv2.line(img, (x0, y0), (x0 + cl, y0), c_hi, 1, cv2.LINE_AA)
+    cv2.line(img, (x0, y0), (x0, y0 + cl), c_hi, 1, cv2.LINE_AA)
+    cv2.line(img, (x1 - 1, y0), (x1 - 1 - cl, y0), c_hi, 1, cv2.LINE_AA)
+    cv2.line(img, (x1 - 1, y0), (x1 - 1, y0 + cl), c_hi, 1, cv2.LINE_AA)
+    cv2.line(img, (x0, y1 - 1), (x0 + cl, y1 - 1), c_hi, 1, cv2.LINE_AA)
+    cv2.line(img, (x0, y1 - 1), (x0, y1 - 1 - cl), c_hi, 1, cv2.LINE_AA)
+    cv2.line(img, (x1 - 1, y1 - 1), (x1 - 1 - cl, y1 - 1), c_hi, 1, cv2.LINE_AA)
+    cv2.line(img, (x1 - 1, y1 - 1), (x1 - 1, y1 - 1 - cl), c_hi, 1, cv2.LINE_AA)
+
+    if accent_left:
+        cv2.rectangle(img, (x0, y0 + 2), (x0 + 2, y1 - 3), (255, 228, 30), -1)
+
+
+def _draw_3d_polyline_tech(img: np.ndarray, pts_world: np.ndarray, cum_dist: np.ndarray,
+                           R_wc: np.ndarray, t_wc: np.ndarray,
+                           fx: float, fy: float, cx: float, cy: float,
+                           cur_dist: float, t_sec: float):
+    """Draw a depth-attenuated holographic neon 3D trajectory ribbon with animated energy pulses."""
+    n = len(pts_world)
+    if n < 2:
+        return
+    H, W = img.shape[:2]
+    R_cw = R_wc.T
+    p_cam = (pts_world - t_wc[None, :]) @ R_cw.T
+    z_near = 0.28
+    z_fade_start = 18.0
+    z_max = 62.0
+    total_len = max(1e-3, float(cum_dist[-1]))
+
+    gw, gh = max(2, W // 2), max(2, H // 2)
+    glow_half = np.zeros((gh, gw, 3), dtype=np.uint8)
+    core_layer = np.zeros((H, W, 3), dtype=np.uint8)
+    core_mask = np.zeros((H, W), dtype=np.uint8)
+
+    def project(p):
+        u = int(round(fx * p[0] / p[2] + cx))
+        v = int(round(fy * p[1] / p[2] + cy))
+        return u, v
+
+    for i in range(n - 1):
+        p0 = p_cam[i]
+        p1 = p_cam[i + 1]
+        z0, z1 = float(p0[2]), float(p1[2])
+        if (z0 < z_near and z1 < z_near) or (z0 > z_max and z1 > z_max):
+            continue
+        if z0 < z_near:
+            alpha = (z_near - z0) / max(1e-6, z1 - z0)
+            p0 = p0 + alpha * (p1 - p0)
+            z0 = z_near
+        elif z1 < z_near:
+            alpha = (z_near - z1) / max(1e-6, z0 - z1)
+            p1 = p1 + alpha * (p0 - p1)
+            z1 = z_near
+        z_mid = 0.5 * (z0 + z1)
+        if z_mid > z_max:
+            continue
+        fade = 1.0 if z_mid <= z_fade_start else max(0.0, 1.0 - (z_mid - z_fade_start) / (z_max - z_fade_start))
+        if fade < 0.06:
+            continue
+
+        u0, v0 = project(p0)
+        u1, v1 = project(p1)
+        if (max(u0, u1) < -W or min(u0, u1) > 2 * W or
+                max(v0, v1) < -H or min(v0, v1) > 2 * H):
+            continue
+
+        d_mid = 0.5 * (float(cum_dist[i]) + float(cum_dist[i + 1]))
+        if d_mid <= cur_dist:
+            # Traveled: luminous electric cyan (BGR)
+            glow_col = (int(240 * fade), int(210 * fade), int(20 * fade))
+            core_col = (int(255 * fade), int(248 * fade), int(155 * fade))
+            thick_g, thick_c = 4, 2
+        else:
+            # Upcoming: sleek neon sky-blue -> cyber violet gradient (BGR)
+            ahead = min(1.0, max(0.0, (d_mid - cur_dist) / max(40.0, total_len * 0.35)))
+            b = int((255 - ahead * 10) * fade)
+            g = int((185 - ahead * 60) * fade)
+            r = int((35 + ahead * 125) * fade)
+            glow_col = (b, g, r)
+            core_col = (min(255, int(b * 1.15)), min(255, int(g * 1.25)), min(255, int(r * 1.25 + 35 * fade)))
+            thick_g, thick_c = 3, 2
+
+        cv2.line(glow_half, (u0 // 2, v0 // 2), (u1 // 2, v1 // 2), glow_col, thick_g, cv2.LINE_AA)
+        cv2.line(core_layer, (u0, v0), (u1, v1), core_col, thick_c, cv2.LINE_AA)
+        cv2.line(core_mask, (u0, v0), (u1, v1), int(215 * fade), thick_c, cv2.LINE_AA)
+
+    # Animated energy pulses gliding forward along upcoming path
+    pulse_span = 68.0
+    pulse_spacing = 17.0
+    for k in range(4):
+        d_p = cur_dist + ((t_sec * 20.0 + k * pulse_spacing) % pulse_span)
+        if d_p >= total_len:
+            continue
+        idx = int(np.searchsorted(cum_dist, d_p, side="left"))
+        idx = max(0, min(n - 1, idx))
+        p = p_cam[idx]
+        if z_near < p[2] < z_max:
+            fade = 1.0 if p[2] <= z_fade_start else max(0.0, 1.0 - (p[2] - z_fade_start) / (z_max - z_fade_start))
+            u, v = project(p)
+            if 0 <= u < W and 0 <= v < H:
+                rad = max(2, int(round(5.5 * fade)))
+                cv2.circle(glow_half, (u // 2, v // 2), max(2, rad), (255, 240, 130), -1, cv2.LINE_AA)
+                cv2.circle(core_layer, (u, v), max(2, rad // 2 + 1), (255, 255, 235), -1, cv2.LINE_AA)
+                cv2.circle(core_mask, (u, v), max(2, rad // 2 + 1), int(245 * fade), -1, cv2.LINE_AA)
+
+    # Composite additive neon bloom + crisp translucent core
+    glow_blur = cv2.GaussianBlur(glow_half, (0, 0), sigmaX=4.2)
+    glow_up = cv2.resize(glow_blur, (W, H), interpolation=cv2.INTER_LINEAR)
+    cv2.add(img, (glow_up.astype(np.uint16) * 8 // 10).astype(np.uint8), dst=img)
+
+    alpha_m = (core_mask.astype(np.float32) / 255.0)[..., None]
+    img[:] = np.clip(img.astype(np.float32) * (1.0 - alpha_m * 0.72) + core_layer.astype(np.float32) * (alpha_m * 0.92),
+                     0, 255).astype(np.uint8)
+
+    # Floating holographic START / END beacons when within 45m
+    for idx, col, lbl in ((0, (140, 245, 75), "START"), (n - 1, (105, 115, 255), "END")):
+        p = p_cam[idx]
+        if 0.6 < p[2] < 45.0:
+            u, v = project(p)
+            if 20 <= u < W - 70 and 45 <= v < H - 12:
+                stem_top = max(12, v - 32)
+                cv2.line(img, (u, v), (u, stem_top), col, 1, cv2.LINE_AA)
+                cv2.circle(img, (u, v), 8, col, 1, cv2.LINE_AA)
+                cv2.circle(img, (u, v), 3, (255, 255, 255), -1, cv2.LINE_AA)
+                bx0, by0, bx1, by1 = u + 6, stem_top - 10, min(W - 4, u + 58), stem_top + 8
+                sub = img[by0:by1, bx0:bx1]
+                if sub.size > 0:
+                    dark = np.full_like(sub, (18, 12, 8))
+                    cv2.addWeighted(dark, 0.72, sub, 0.28, 0.0, sub)
+                    cv2.rectangle(img, (bx0, by0), (bx1 - 1, by1 - 1), col, 1, cv2.LINE_AA)
+                    cv2.putText(img, lbl, (bx0 + 6, by1 - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.38, col, 1, cv2.LINE_AA)
+
+
+class _TechShowcaseCompositor:
+    """High-tech showcase post-processor: filmic grade, depth scan sweep, neon HUD & frosted BEV radar."""
+
+    def __init__(self, W: int, H: int, scene_name: str, num_gaussians: int,
+                 pts_world: np.ndarray, cum_dist: np.ndarray, total_len: float, duration_sec: float):
+        self.W = W
+        self.H = H
+        self.scene_name = scene_name.upper()
+        self.num_gaussians = num_gaussians
+        self.pts_world = pts_world
+        self.cum_dist = cum_dist
+        self.total_len = max(1e-3, total_len)
+        self.duration_sec = max(1e-3, duration_sec)
+
+        # 1. Precompute subtle filmic S-curve LUT (per-channel BGR)
+        x = np.linspace(0.0, 1.0, 256, dtype=np.float64)
+        base = np.clip(x - 0.042 * np.sin(2.0 * math.pi * x), 0.0, 1.0)
+        lut_b = np.clip((base + 0.014 * (1.0 - base) * base) * 255.0, 0, 255).astype(np.uint8)
+        lut_g = np.clip((base + 0.004 * (1.0 - base) * base) * 255.0, 0, 255).astype(np.uint8)
+        lut_r = np.clip((base - 0.006 * (1.0 - base) * base) * 255.0, 0, 255).astype(np.uint8)
+        self.lut = np.stack([lut_b, lut_g, lut_r], axis=1).reshape(256, 1, 3)
+
+        # 2. Precompute soft elliptical optical vignette (fixed-point uint16 / 256)
+        yy = np.linspace(-1.0, 1.0, H, dtype=np.float32)[:, None]
+        xx = np.linspace(-1.0, 1.0, W, dtype=np.float32)[None, :]
+        r2 = np.clip(xx * xx * 0.85 + yy * yy * 1.0, 0.0, 2.0)
+        vig = np.clip(1.0 - 0.16 * np.maximum(0.0, r2 - 0.35), 0.80, 1.0)
+        self.vig_u16 = np.rint(vig * 256.0).astype(np.uint16)[..., None]
+
+        # 3. Load crisp TrueType fonts via Pillow
+        sans_bold = [
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        ]
+        sans_reg = [
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ]
+        mono_bold = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        ]
+        mono_reg = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        ]
+        self.f_title_big = _load_font(sans_bold, 34 if W >= 1100 else 26)
+        self.f_title_sub = _load_font(mono_bold, 14 if W >= 1100 else 12)
+        self.f_hud_hdr = _load_font(sans_bold, 13)
+        self.f_hud_sub = _load_font(sans_reg, 12)
+        self.f_mono_sm = _load_font(mono_bold, 12)
+        self.f_mono_xs = _load_font(mono_reg, 11)
+        self.f_compass = _load_font(mono_bold, 11)
+
+        # 4. Precompute BEV radar geometry
+        self.radar_sz = max(168, min(214, min(W, H) // 3 - 20))
+        self.radar_margin = 22
+        self.rx0 = W - self.radar_sz - self.radar_margin
+        self.ry0 = H - self.radar_sz - self.radar_margin
+        if len(pts_world) >= 2:
+            xs = pts_world[:, 0].astype(np.float64)
+            ys = pts_world[:, 1].astype(np.float64)
+            min_x, max_x = float(xs.min()), float(xs.max())
+            min_y, max_y = float(ys.min()), float(ys.max())
+            pad = 24.0
+            span_x = max(1e-2, max_x - min_x)
+            span_y = max(1e-2, max_y - min_y)
+            self.r_scale = min((self.radar_sz - 2.0 * pad) / span_x, (self.radar_sz - 2.0 * pad - 14.0) / span_y)
+            self.r_ox = self.rx0 + (self.radar_sz - span_x * self.r_scale) * 0.5 - min_x * self.r_scale
+            self.r_oy = self.ry0 + 10.0 + (self.radar_sz - 10.0 - span_y * self.r_scale) * 0.5 + max_y * self.r_scale
+            self.radar_px_all = np.stack([
+                np.rint(self.r_ox + xs * self.r_scale).astype(np.int32),
+                np.rint(self.r_oy - ys * self.r_scale).astype(np.int32),
+            ], axis=1)
+        else:
+            self.radar_px_all = np.zeros((0, 2), dtype=np.int32)
+
+    def scan_sweep_frac(self, t_sec: float) -> float:
+        """Return scanline X fraction (0..0.72) during the 4.5s Neural Depth Scan highlight, else 0."""
+        if self.duration_sec < 12.0:
+            return 0.0
+        t_start = self.duration_sec * 0.22
+        t_dur = min(4.8, self.duration_sec * 0.12)
+        if t_sec < t_start or t_sec > t_start + t_dur:
+            return 0.0
+        u = (t_sec - t_start) / max(1e-3, t_dur)
+        if u < 0.38:
+            return 0.72 * _ease_in_out_cubic(u / 0.38)
+        if u < 0.62:
+            return 0.72
+        return 0.72 * (1.0 - _ease_in_out_cubic((u - 0.62) / 0.38))
+
+    def apply_grade_and_vignette(self, img: np.ndarray):
+        graded = cv2.LUT(img, self.lut)
+        img[:] = ((graded.astype(np.uint16) * self.vig_u16) >> 8).astype(np.uint8)
+
+    def apply_depth_scan_sweep(self, img: np.ndarray, depth_cyber: np.ndarray, scan_frac: float):
+        W, H = self.W, self.H
+        sx = max(2, min(W - 3, int(round(scan_frac * W))))
+        # Blend 88% cyber holographic depth + 12% subtle RGB texture on scanned side
+        img[:, :sx] = cv2.addWeighted(depth_cyber[:, :sx], 0.88, img[:, :sx], 0.12, 0.0)
+
+        # Glowing electric-cyan vertical laser scan beam with soft trailing halo
+        beam_half = 38
+        x0 = max(0, sx - beam_half)
+        x1 = min(W, sx + beam_half + 1)
+        dx = np.abs(np.arange(x0, x1, dtype=np.float32) - float(sx))
+        falloff = np.exp(-dx / 8.5)[None, :, None]
+        beam_col = np.array([255.0, 232.0, 45.0], dtype=np.float32)[None, None, :]
+        region = img[:, x0:x1].astype(np.float32) + falloff * beam_col * 0.78
+        img[:, x0:x1] = np.clip(region, 0, 255).astype(np.uint8)
+
+        # Crisp luminous laser core + precision vertical ticks
+        cv2.line(img, (sx, 0), (sx, H - 1), (255, 252, 220), 2, cv2.LINE_AA)
+        for ty in range(48, H - 48, 36):
+            tick = 9 if (ty % 108 == 0) else 4
+            cv2.line(img, (max(0, sx - tick), ty), (min(W - 1, sx + tick), ty), (255, 240, 120), 1, cv2.LINE_AA)
+
+    def draw_bev_radar(self, img: np.ndarray, cam_pos: np.ndarray, cam_yaw: float, cur_dist: float, t_sec: float):
+        if len(self.radar_px_all) < 2 or self.W < self.radar_sz + 80:
+            return
+        x0, y0, sz = self.rx0, self.ry0, self.radar_sz
+        _frosted_panel(img, x0, y0, sz, sz, tint_bgr=(18, 12, 7), tint_alpha=0.72,
+                       border_bgr=(215, 185, 45), border_alpha=0.52, corner_len=11)
+
+        cx_r, cy_r = x0 + sz // 2, y0 + sz // 2 + 5
+        # Subtle concentric radar rings & crosshair grid
+        grid_ov = img[y0:y0 + sz, x0:x0 + sz].copy()
+        for rad in (sz // 6, sz // 3, int(sz * 0.45)):
+            cv2.circle(grid_ov, (cx_r - x0, cy_r - y0), rad, (95, 78, 30), 1, cv2.LINE_AA)
+        cv2.line(grid_ov, (cx_r - x0, 22), (cx_r - x0, sz - 6), (75, 62, 26), 1)
+        cv2.line(grid_ov, (6, cy_r - y0), (sz - 6, cy_r - y0), (75, 62, 26), 1)
+        cv2.addWeighted(grid_ov, 0.35, img[y0:y0 + sz, x0:x0 + sz], 0.65, 0.0, img[y0:y0 + sz, x0:x0 + sz])
+
+        # Neon glow trajectory inside radar ROI
+        glow = np.zeros((sz, sz, 3), dtype=np.uint8)
+        loc_all = self.radar_px_all - np.array([[x0, y0]], dtype=np.int32)
+        cv2.polylines(glow, [loc_all], False, (220, 145, 35), 3, cv2.LINE_AA)
+        done_mask = self.cum_dist <= cur_dist
+        if int(done_mask.sum()) >= 2:
+            cv2.polylines(glow, [loc_all[done_mask]], False, (255, 228, 30), 4, cv2.LINE_AA)
+        glow_b = cv2.GaussianBlur(glow, (0, 0), sigmaX=3.0)
+        cv2.add(img[y0:y0 + sz, x0:x0 + sz], (glow_b.astype(np.uint16) * 7 // 10).astype(np.uint8),
+                dst=img[y0:y0 + sz, x0:x0 + sz])
+
+        cv2.polylines(img, [self.radar_px_all], False, (230, 165, 55), 1, cv2.LINE_AA)
+        if int(done_mask.sum()) >= 2:
+            cv2.polylines(img, [self.radar_px_all[done_mask]], False, (255, 245, 110), 2, cv2.LINE_AA)
+
+        # Start (green) & End (coral) beacons
+        cv2.circle(img, tuple(self.radar_px_all[0]), 4, (130, 235, 65), -1, cv2.LINE_AA)
+        cv2.circle(img, tuple(self.radar_px_all[-1]), 4, (105, 115, 255), -1, cv2.LINE_AA)
+
+        # Camera position, frustum cone & animated radar ping
+        cpx = int(round(self.r_ox + float(cam_pos[0]) * self.r_scale))
+        cpy = int(round(self.r_oy - float(cam_pos[1]) * self.r_scale))
+        if x0 + 4 < cpx < x0 + sz - 4 and y0 + 20 < cpy < y0 + sz - 4:
+            ping_phase = (t_sec * 0.85) % 1.0
+            ping_r = int(round(5 + ping_phase * 22))
+            ping_a = (1.0 - ping_phase) * 0.65
+            ping_ov = img[y0:y0 + sz, x0:x0 + sz].copy()
+            cv2.circle(ping_ov, (cpx - x0, cpy - y0), ping_r, (255, 235, 70), 1, cv2.LINE_AA)
+            cv2.addWeighted(ping_ov, ping_a, img[y0:y0 + sz, x0:x0 + sz], 1.0 - ping_a, 0.0, img[y0:y0 + sz, x0:x0 + sz])
+
+            cone_len = 22.0
+            half_fov = 0.50
+            c1 = (int(round(cpx + cone_len * math.cos(-(cam_yaw - half_fov)))),
+                  int(round(cpy + cone_len * math.sin(-(cam_yaw - half_fov)))))
+            c2 = (int(round(cpx + cone_len * math.cos(-(cam_yaw + half_fov)))),
+                  int(round(cpy + cone_len * math.sin(-(cam_yaw + half_fov)))))
+            cone_ov = img[y0:y0 + sz, x0:x0 + sz].copy()
+            tri = np.array([[cpx - x0, cpy - y0], [c1[0] - x0, c1[1] - y0], [c2[0] - x0, c2[1] - y0]], dtype=np.int32)
+            cv2.fillConvexPoly(cone_ov, tri, (255, 230, 55), cv2.LINE_AA)
+            cv2.addWeighted(cone_ov, 0.34, img[y0:y0 + sz, x0:x0 + sz], 0.66, 0.0, img[y0:y0 + sz, x0:x0 + sz])
+
+            cv2.circle(img, (cpx, cpy), 5, (14, 10, 6), -1, cv2.LINE_AA)
+            cv2.circle(img, (cpx, cpy), 3, (255, 250, 175), -1, cv2.LINE_AA)
+
+    def draw_hud_and_titles(self, img: np.ndarray, cam_pos: np.ndarray, cam_yaw: float,
+                            cur_dist: float, speed: float, t_sec: float,
+                            show_minimap: bool, scan_active: bool):
+        W, H = self.W, self.H
+        # 1. Subtle 4-corner cinematic framing brackets
+        ov = img.copy()
+        m, bl = 12, 22
+        bc = (235, 215, 110)
+        for (px, py, dx, dy) in ((m, m, 1, 1), (W - 1 - m, m, -1, 1),
+                                 (m, H - 1 - m, 1, -1), (W - 1 - m, H - 1 - m, -1, -1)):
+            cv2.line(ov, (px, py), (px + dx * bl, py), bc, 1, cv2.LINE_AA)
+            cv2.line(ov, (px, py), (px, py + dy * bl), bc, 1, cv2.LINE_AA)
+        cv2.addWeighted(ov, 0.38, img, 0.62, 0.0, img)
+
+        # 2. Frosted glass panels (OpenCV fast blur)
+        tl_x, tl_y, tl_w, tl_h = 24, 22, 368, 78
+        _frosted_panel(img, tl_x, tl_y, tl_w, tl_h, tint_bgr=(18, 12, 7), tint_alpha=0.68,
+                       border_bgr=(215, 185, 45), border_alpha=0.45, accent_left=True, corner_len=9)
+
+        # Top-center compass strip
+        cp_w, cp_h = 296, 34
+        cp_x, cp_y = (W - cp_w) // 2, 22
+        show_compass = W >= 960
+        if show_compass:
+            _frosted_panel(img, cp_x, cp_y, cp_w, cp_h, tint_bgr=(18, 12, 7), tint_alpha=0.62,
+                           border_bgr=(200, 175, 55), border_alpha=0.38, corner_len=7)
+
+        # Top-right status pill
+        tr_w, tr_h = 192, 32
+        tr_x, tr_y = W - tr_w - 24, 22
+        _frosted_panel(img, tr_x, tr_y, tr_w, tr_h,
+                       tint_bgr=(28, 22, 8) if scan_active else (18, 12, 7),
+                       tint_alpha=0.74 if scan_active else 0.64,
+                       border_bgr=(255, 235, 65) if scan_active else (195, 175, 55),
+                       border_alpha=0.80 if scan_active else 0.42, corner_len=7)
+
+        # Bottom-left timeline scrubber bar
+        bl_x, bl_w, bl_h = 24, 368, 38
+        bl_y = H - bl_h - 22
+        _frosted_panel(img, bl_x, bl_y, bl_w, bl_h, tint_bgr=(18, 12, 7), tint_alpha=0.68,
+                       border_bgr=(215, 185, 45), border_alpha=0.42, corner_len=8)
+
+        # Glowing progress track inside bottom-left bar
+        prog = max(0.0, min(1.0, cur_dist / self.total_len))
+        bar_x0, bar_x1, bar_y = bl_x + 14, bl_x + bl_w - 14, bl_y + 26
+        cv2.line(img, (bar_x0, bar_y), (bar_x1, bar_y), (62, 54, 42), 3, cv2.LINE_AA)
+        bar_cur = int(round(bar_x0 + (bar_x1 - bar_x0) * prog))
+        if bar_cur > bar_x0:
+            cv2.line(img, (bar_x0, bar_y), (bar_cur, bar_y), (255, 225, 35), 3, cv2.LINE_AA)
+        cv2.circle(img, (bar_cur, bar_y), 4, (255, 250, 200), -1, cv2.LINE_AA)
+
+        # Pulsing status indicator dot in top-left & top-right
+        pulse = 0.55 + 0.45 * math.sin(t_sec * 4.5)
+        dot_c = (int(255 * pulse), int(235 * pulse), int(45 * pulse))
+        cv2.circle(img, (tl_x + 16, tl_y + 17), 4, dot_c, -1, cv2.LINE_AA)
+        pill_dot_c = (255, 240, 60) if scan_active else (155, 245, 75)
+        cv2.circle(img, (tr_x + 16, tr_y + 16), 4, pill_dot_c, -1, cv2.LINE_AA)
+
+        # Compass ticks & center caret (right 52px reserved for numeric heading readout)
+        hdg_deg = (-math.degrees(cam_yaw)) % 360.0
+        cp_sep_x = cp_x + cp_w - 52
+        if show_compass:
+            px_per_deg = 2.6
+            c_mid = cp_x + (cp_w - 52) // 2
+            for deg in range(0, 360, 15):
+                diff = ((deg - hdg_deg + 540.0) % 360.0) - 180.0
+                tx = int(round(c_mid + diff * px_per_deg))
+                if cp_x + 10 < tx < cp_sep_x - 8:
+                    major = (deg % 45 == 0)
+                    cv2.line(img, (tx, cp_y + cp_h - (10 if major else 6)),
+                             (tx, cp_y + cp_h - 3), (235, 220, 120) if major else (120, 115, 95), 1)
+            cv2.line(img, (cp_sep_x, cp_y + 6), (cp_sep_x, cp_y + cp_h - 6), (130, 115, 55), 1, cv2.LINE_AA)
+            tri = np.array([[c_mid, cp_y + 7], [c_mid - 5, cp_y + 1], [c_mid + 5, cp_y + 1]], dtype=np.int32)
+            cv2.fillConvexPoly(img, tri, (255, 235, 55), cv2.LINE_AA)
+
+        # 3. Crisp TrueType typography via Pillow RGBA overlay (all text rendered in one fast pass!)
+        gs_str = f"{self.num_gaussians / 1e6:.2f}M GAUSSIANS" if self.num_gaussians > 0 else "3DGS MAP"
+        mm_cur, ss_cur = divmod(int(t_sec), 60)
+        mm_tot, ss_tot = divmod(int(round(self.duration_sec)), 60)
+        pct = int(round(prog * 100.0))
+
+        # Intro cinematic title alpha (0.35s .. 3.65s)
+        title_alpha = 0.0
+        if 0.35 <= t_sec <= 3.65:
+            if t_sec < 1.10:
+                title_alpha = _ease_in_out_cubic((t_sec - 0.35) / 0.75)
+            elif t_sec <= 2.80:
+                title_alpha = 1.0
+            else:
+                title_alpha = 1.0 - _ease_in_out_cubic((t_sec - 2.80) / 0.85)
+
+        if _HAS_PIL and self.f_hud_hdr is not None:
+            rgba = _PILImage.new("RGBA", (W, H), (0, 0, 0, 0))
+            draw = _PILDraw.Draw(rgba)
+
+            # Top-Left Telemetry Text
+            draw.text((tl_x + 28, tl_y + 9), "LIGHTNING-LM  //  3DGS FLYTHROUGH",
+                      font=self.f_hud_hdr, fill=(105, 238, 255, 245))
+            draw.text((tl_x + 14, tl_y + 30), f"{self.scene_name}   ·   {gs_str}",
+                      font=self.f_hud_sub, fill=(212, 224, 238, 225))
+            draw.text((tl_x + 14, tl_y + 52),
+                      f"DIST {cur_dist:5.1f}/{self.total_len:5.1f}m   ALT {cam_pos[2]:+4.1f}m   {speed:4.1f}m/s",
+                      font=self.f_mono_sm, fill=(240, 248, 255, 240))
+
+            # Top-Center Compass Labels
+            if show_compass:
+                cardinals = {0: "N", 45: "NE", 90: "E", 135: "SE", 180: "S", 225: "SW", 270: "W", 315: "NW"}
+                px_per_deg = 2.6
+                c_mid = cp_x + (cp_w - 52) // 2
+                for deg, lbl in cardinals.items():
+                    diff = ((deg - hdg_deg + 540.0) % 360.0) - 180.0
+                    tx = int(round(c_mid + diff * px_per_deg))
+                    if cp_x + 16 < tx < cp_sep_x - 18:
+                        draw.text((tx - (4 if len(lbl) == 1 else 7), cp_y + 9), lbl,
+                                  font=self.f_compass, fill=(220, 236, 250, 220))
+                hdg_txt = f"{int(round(hdg_deg)) % 360:03d}°"
+                draw.text((cp_sep_x + 10, cp_y + 10), hdg_txt, font=self.f_mono_xs, fill=(95, 238, 255, 240))
+
+            # Top-Right Mode Pill Text
+            mode_txt = "NEURAL DEPTH SCAN" if scan_active else "3DGS PHOTOREAL"
+            mode_col = (105, 245, 255, 255) if scan_active else (224, 238, 248, 235)
+            draw.text((tr_x + 28, tr_y + 9), mode_txt, font=self.f_mono_sm, fill=mode_col)
+
+            # Bottom-Left Timeline Text
+            draw.text((bl_x + 14, bl_y + 6), f"TIME  {mm_cur:02d}:{ss_cur:02d} / {mm_tot:02d}:{ss_tot:02d}",
+                      font=self.f_mono_xs, fill=(215, 228, 242, 230))
+            draw.text((bl_x + bl_w - 50, bl_y + 6), f"{pct:3d}%",
+                      font=self.f_mono_sm, fill=(105, 240, 255, 245))
+
+            # Bottom-Right Radar Header Text
+            if show_minimap and len(self.radar_px_all) >= 2:
+                draw.text((self.rx0 + 10, self.ry0 + 6), "BEV RADAR", font=self.f_mono_xs, fill=(105, 238, 255, 235))
+                dist_tag = f"{int(round(self.total_len))}m"
+                draw.text((self.rx0 + self.radar_sz - 10 - len(dist_tag) * 7, self.ry0 + 6),
+                          dist_tag, font=self.f_mono_xs, fill=(195, 210, 225, 210))
+
+            # Cinematic Intro Title Overlay (centered upper-middle, sleek minimal)
+            if title_alpha > 0.02:
+                a_main = int(245 * title_alpha)
+                a_sub = int(220 * title_alpha)
+                a_bg = int(145 * title_alpha)
+                cy_t = int(H * 0.40)
+                t_top = "LIGHTNING-LM   ·   NEURAL 3D RECONSTRUCTION"
+                t_mid = "3D GAUSSIAN SPLATTING FLYTHROUGH"
+                t_bot = f"{gs_str}   ·   {self.total_len:.1f}m TRAJECTORY   ·   {W}×{H} HD"
+                max_tw = max(
+                    draw.textbbox((0, 0), t_top, font=self.f_title_sub)[2],
+                    draw.textbbox((0, 0), t_mid, font=self.f_title_big)[2],
+                    draw.textbbox((0, 0), t_bot, font=self.f_mono_sm)[2],
+                )
+                bw = min(W - 48, max(620, max_tw + 84))
+                bx0 = (W - bw) // 2
+                draw.rounded_rectangle([bx0, cy_t - 54, bx0 + bw, cy_t + 58], radius=10,
+                                       fill=(6, 12, 22, a_bg), outline=(45, 215, 255, int(155 * title_alpha)), width=1)
+                for txt, fnt, y_off, col in (
+                    (t_top, self.f_title_sub, -40, (90, 236, 255, a_sub)),
+                    (t_mid, self.f_title_big, -18, (245, 250, 255, a_main)),
+                    (t_bot, self.f_mono_sm, 32, (195, 218, 238, a_sub)),
+                ):
+                    bb = draw.textbbox((0, 0), txt, font=fnt)
+                    tw = bb[2] - bb[0]
+                    draw.text(((W - tw) // 2, cy_t + y_off), txt, font=fnt, fill=col)
+                line_half = int((bw * 0.36) * title_alpha)
+                draw.line([(W // 2 - line_half, cy_t + 23), (W // 2 + line_half, cy_t + 23)],
+                          fill=(60, 230, 255, int(185 * title_alpha)), width=1)
+
+            ov_arr = np.asarray(rgba, dtype=np.uint8)
+            a = ov_arr[:, :, 3:4].astype(np.float32) / 255.0
+            ov_bgr = ov_arr[:, :, [2, 1, 0]].astype(np.float32)
+            img[:] = np.clip(img.astype(np.float32) * (1.0 - a) + ov_bgr * a, 0, 255).astype(np.uint8)
+        else:
+            cv2.putText(img, f"LIGHTNING-LM // 3DGS | {cur_dist:.1f}/{self.total_len:.1f}m",
+                        (tl_x + 26, tl_y + 24), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 238, 105), 1, cv2.LINE_AA)
+
+        # 4. Cinematic smooth fade-in (0..0.9s) and fade-out (last 1.1s)
+        fade = 1.0
+        if t_sec < 0.9:
+            fade = min(fade, _ease_in_out_cubic(t_sec / 0.9))
+        rem = self.duration_sec - t_sec
+        if rem < 1.1:
+            fade = min(fade, _ease_in_out_cubic(max(0.0, rem) / 1.1))
+        if fade < 0.999:
+            img[:] = np.clip(img.astype(np.float32) * fade, 0, 255).astype(np.uint8)
+
+
 def export_tour_video(engine: "GS3DRenderEngine", out_path: Path,
-                      width: int = 960, height: int = 720, fps: int = 30,
-                      fov: float = 65.0, speed: float = 6.0, max_sec: float = 45.0,
+                      width: int = 1280, height: int = 720, fps: int = 30,
+                      fov: float = 70.0, speed: float = 6.0, max_sec: float = 45.0,
                       height_offset: float = 0.5, smooth: float = 0.60,
                       overlay_traj: bool = True, show_minimap: bool = True,
                       overlay_lidar: bool = False, mode: int = 0,
-                      max_depth: float = 35.0, scale: float = 1.0) -> dict:
-    """Render and save a smoothed trajectory tour MP4 video with optional 3D polyline and BEV minimap."""
+                      max_depth: float = 35.0, scale: float = 1.0,
+                      tech_style: bool = True, scan_sweep: bool = True) -> dict:
+    """Render and save a smoothed trajectory tour MP4 video with optional high-tech HUD & depth scan."""
     traj_meta = engine.scene_meta.get("traj", {})
     pts = traj_meta.get("points", [])
     if len(pts) < 2:
@@ -481,12 +1028,13 @@ def export_tour_video(engine: "GS3DRenderEngine", out_path: Path,
     proc = None
     cv_writer = None
     codec_used = "h264"
+    crf = "18" if tech_style else "20"
     if ffmpeg_bin:
         cmd = [
             ffmpeg_bin, "-y", "-loglevel", "error",
             "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgr24",
             "-s", f"{W}x{H}", "-r", str(fps), "-i", "-",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "20",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", crf,
             "-movflags", "+faststart", str(out_path),
         ]
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
@@ -505,6 +1053,21 @@ def export_tour_video(engine: "GS3DRenderEngine", out_path: Path,
     a_pos = (1.0 - math.exp(-dt / tau_pos)) if smooth_lvl > 0.01 else 1.0
     a_ang = (1.0 - math.exp(-dt / tau_ang)) if smooth_lvl > 0.01 else 1.0
 
+    fx = 0.5 * W / math.tan(math.radians(max(15.0, min(140.0, fov))) * 0.5)
+    fy, cx, cy = fx, 0.5 * W, 0.5 * H
+
+    compositor = None
+    if tech_style:
+        compositor = _TechShowcaseCompositor(
+            W, H,
+            scene_name=engine.current_scene or "GS3D",
+            num_gaussians=int(engine.scene_meta.get("num_gaussians", 0)),
+            pts_world=engine.traj_xyz,
+            cum_dist=engine.traj_cum_dist,
+            total_len=total_len,
+            duration_sec=duration_sec,
+        )
+
     def sample_traj(d: float):
         d = max(0.0, min(total_len, d))
         idx = int(np.searchsorted(dists, d, side="right")) - 1
@@ -522,7 +1085,8 @@ def export_tour_video(engine: "GS3DRenderEngine", out_path: Path,
     cur_pitch = 0.0
     try:
         for f in range(num_frames):
-            d = min(total_len, f * speed * dt)
+            t_sec = f * dt
+            d = min(total_len, t_sec * speed)
             t_pos, t_yaw, t_pitch = sample_traj(d)
             target_pos = np.array([t_pos[0], t_pos[1], t_pos[2] + height_offset], dtype=np.float64)
             target_pitch = max(-1.2, min(1.2, t_pitch - 0.04))
@@ -536,23 +1100,52 @@ def export_tour_video(engine: "GS3DRenderEngine", out_path: Path,
                 cur_pitch += (target_pitch - cur_pitch) * a_ang
 
             R_wc = yaw_pitch_to_Rwc(cur_yaw, cur_pitch)
-            bgr, _ = engine.render_bgr(
-                R_wc, cur_pos.astype(np.float32), W, H,
-                fov_deg=fov, scaling_mod=scale, mode=mode, max_depth=max_depth,
-                overlay_lidar=overlay_lidar, overlay_traj=overlay_traj,
-                traj_cur_dist=d,
-            )
-            if show_minimap:
-                _draw_bev_minimap(bgr, engine.traj_xyz, engine.traj_cum_dist, cur_pos, cur_yaw, d)
+            pos_f = cur_pos.astype(np.float32)
 
-            # Compact semi-transparent top-left HUD
-            if W > 340 and H > 50:
-                roi = bgr[12:40, 12:322]
-                ov = np.full_like(roi, (18, 14, 10), dtype=np.uint8)
-                cv2.addWeighted(ov, 0.72, roi, 0.28, 0.0, roi)
-                pct = int(100.0 * d / max(1e-3, total_len))
-                txt = f"3DGS Tour | {d:.1f} / {total_len:.1f} m ({pct}%)"
-                cv2.putText(bgr, txt, (20, 31), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (240, 244, 248), 1, cv2.LINE_AA)
+            if compositor is not None:
+                bgr, _ = engine.render_bgr(
+                    R_wc, pos_f, W, H,
+                    fov_deg=fov, scaling_mod=scale, mode=mode, max_depth=max_depth,
+                    overlay_lidar=overlay_lidar, overlay_traj=False,
+                )
+                compositor.apply_grade_and_vignette(bgr)
+
+                scan_frac = compositor.scan_sweep_frac(t_sec) if (scan_sweep and mode == 0) else 0.0
+                if scan_frac > 0.005:
+                    depth_cyber, _ = engine.render_bgr(
+                        R_wc, pos_f, W, H,
+                        fov_deg=fov, scaling_mod=scale, mode=5, max_depth=max_depth,
+                        overlay_lidar=False, overlay_traj=False,
+                    )
+                    compositor.apply_depth_scan_sweep(bgr, depth_cyber, scan_frac)
+
+                if overlay_traj and len(engine.traj_xyz) >= 2:
+                    _draw_3d_polyline_tech(
+                        bgr, engine.traj_xyz, engine.traj_cum_dist,
+                        R_wc, pos_f, fx, fy, cx, cy, cur_dist=d, t_sec=t_sec,
+                    )
+                if show_minimap:
+                    compositor.draw_bev_radar(bgr, cur_pos, cur_yaw, d, t_sec)
+                compositor.draw_hud_and_titles(
+                    bgr, cur_pos, cur_yaw, d, speed, t_sec,
+                    show_minimap=show_minimap, scan_active=(scan_frac > 0.005),
+                )
+            else:
+                bgr, _ = engine.render_bgr(
+                    R_wc, pos_f, W, H,
+                    fov_deg=fov, scaling_mod=scale, mode=mode, max_depth=max_depth,
+                    overlay_lidar=overlay_lidar, overlay_traj=overlay_traj,
+                    traj_cur_dist=d,
+                )
+                if show_minimap:
+                    _draw_bev_minimap(bgr, engine.traj_xyz, engine.traj_cum_dist, cur_pos, cur_yaw, d)
+                if W > 340 and H > 50:
+                    roi = bgr[12:40, 12:322]
+                    ov = np.full_like(roi, (18, 14, 10), dtype=np.uint8)
+                    cv2.addWeighted(ov, 0.72, roi, 0.28, 0.0, roi)
+                    pct = int(100.0 * d / max(1e-3, total_len))
+                    txt = f"3DGS Tour | {d:.1f} / {total_len:.1f} m ({pct}%)"
+                    cv2.putText(bgr, txt, (20, 31), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (240, 244, 248), 1, cv2.LINE_AA)
 
             if proc is not None:
                 proc.stdin.write(bgr.tobytes())
@@ -570,7 +1163,7 @@ def export_tour_video(engine: "GS3DRenderEngine", out_path: Path,
     elapsed = time.perf_counter() - t0
     size_mb = round(out_path.stat().st_size / (1024 * 1024), 2) if out_path.exists() else 0.0
     print(f"[Viewer] Exported tour video: {out_path} ({num_frames} frames, {W}x{H} @ {fps}fps, "
-          f"{duration_sec:.1f}s, {size_mb} MB, codec={codec_used}) in {elapsed:.1f}s")
+          f"{duration_sec:.1f}s, {size_mb} MB, codec={codec_used}, style={'tech' if tech_style else 'clean'}) in {elapsed:.1f}s")
     return {
         "path": str(out_path),
         "width": W,
@@ -581,6 +1174,7 @@ def export_tour_video(engine: "GS3DRenderEngine", out_path: Path,
         "speed": round(speed, 2),
         "size_mb": size_mb,
         "codec": codec_used,
+        "style": "tech" if tech_style else "clean",
         "elapsed_sec": round(elapsed, 2),
     }
 
@@ -976,6 +1570,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <option value="1">Metric 深度 (Turbo)</option>
             <option value="3">仅平面贴图 (Planar Atlas)</option>
             <option value="4">仅非平面 3DGS</option>
+            <option value="5">全息赛博深度 (线框)</option>
           </select>
         </div>
         <div class="row">
@@ -989,6 +1584,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <select id="resolution">
             <option value="640x480">640 × 480 (超快)</option>
             <option value="960x720" selected>960 × 720 (均衡)</option>
+            <option value="1280x720">1280 × 720 (16:9 展示)</option>
             <option value="1280x960">1280 × 960 (高清)</option>
           </select>
         </div>
@@ -1052,6 +1648,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div class="row">
             <label><input type="checkbox" id="tour-loop" checked /> 循环漫游</label>
             <label><input type="checkbox" id="show-minimap" checked /> 轨迹小地图</label>
+          </div>
+          <div class="row">
+            <label><input type="checkbox" id="tour-tech-style" checked /> 科技感展示 (16:9+全息HUD+深度扫频)</label>
           </div>
           <button class="ctrl-btn" id="btn-tour-export" style="width:100%;">🎬 导出漫游视频 (MP4)</button>
           <div id="tour-export-status" style="font-size:11px;color:var(--muted);line-height:1.4;"></div>
@@ -1741,10 +2340,13 @@ document.getElementById('btn-tour-export').addEventListener('click', async () =>
   if (!currentMeta || tour.points.length < 2) return;
   const btn = document.getElementById('btn-tour-export');
   const box = document.getElementById('tour-export-status');
-  const [W, H] = document.getElementById('resolution').value.split('x').map(Number);
+  const techStyle = document.getElementById('tour-tech-style').checked;
+  const [selW, selH] = document.getElementById('resolution').value.split('x').map(Number);
+  const W = techStyle ? 1280 : selW;
+  const H = techStyle ? 720 : selH;
   btn.disabled = true;
   btn.textContent = '⏳ 正在 GPU 渲染导出...';
-  box.textContent = '预计耗时 5~25 秒，导出期间实时画面会短暂暂停...';
+  box.textContent = '预计耗时 15~50 秒，导出期间实时画面会短暂暂停...';
   try {
     const resp = await fetch('/api/export_video', {
       method: 'POST',
@@ -1753,7 +2355,7 @@ document.getElementById('btn-tour-export').addEventListener('click', async () =>
         width: W,
         height: H,
         fps: 30,
-        fov: parseFloat(document.getElementById('fov').value),
+        fov: techStyle ? Math.max(70.0, parseFloat(document.getElementById('fov').value)) : parseFloat(document.getElementById('fov').value),
         speed: parseFloat(document.getElementById('tour-speed').value),
         max_sec: 45.0,
         height_offset: parseFloat(document.getElementById('tour-height').value),
@@ -1764,6 +2366,8 @@ document.getElementById('btn-tour-export').addEventListener('click', async () =>
         mode: parseInt(document.getElementById('render-mode').value),
         max_depth: parseFloat(document.getElementById('max-depth').value),
         scale: parseFloat(document.getElementById('gs-scale').value),
+        tech_style: techStyle,
+        scan_sweep: techStyle,
       }),
     });
     const data = await resp.json();
@@ -1871,10 +2475,10 @@ def create_app(data_dir: Path, lib_path: Path, initial_scene: str = None) -> web
                     export_tour_video,
                     engine,
                     out_path,
-                    width=int(body.get("width", 960)),
+                    width=int(body.get("width", 1280)),
                     height=int(body.get("height", 720)),
                     fps=int(body.get("fps", 30)),
-                    fov=float(body.get("fov", 65.0)),
+                    fov=float(body.get("fov", 70.0)),
                     speed=float(body.get("speed", 6.0)),
                     max_sec=float(body.get("max_sec", 45.0)),
                     height_offset=float(body.get("height_offset", 0.5)),
@@ -1885,6 +2489,8 @@ def create_app(data_dir: Path, lib_path: Path, initial_scene: str = None) -> web
                     mode=int(body.get("mode", 0)),
                     max_depth=float(body.get("max_depth", 35.0)),
                     scale=float(body.get("scale", 1.0)),
+                    tech_style=bool(body.get("tech_style", True)),
+                    scan_sweep=bool(body.get("scan_sweep", True)),
                 )
             res["url"] = f"/media/{scene}/tour.mp4"
             return web.json_response(res)
@@ -1974,16 +2580,18 @@ def main():
     parser.add_argument("--lib", type=Path, default=DEFAULT_LIB_PATH, help="Path to liblightning.gs3d.so")
     parser.add_argument("--scene", default=None, help="Initial scene name to load")
     parser.add_argument("--export-video", type=Path, default=None, help="Export smoothed trajectory tour MP4 and exit")
-    parser.add_argument("--video-width", type=int, default=960, help="Tour video width (default: 960)")
+    parser.add_argument("--video-width", type=int, default=1280, help="Tour video width (default: 1280)")
     parser.add_argument("--video-height", type=int, default=720, help="Tour video height (default: 720)")
     parser.add_argument("--video-fps", type=int, default=30, help="Tour video FPS (default: 30)")
-    parser.add_argument("--video-fov", type=float, default=65.0, help="Tour video FOV in deg (default: 65.0)")
+    parser.add_argument("--video-fov", type=float, default=70.0, help="Tour video FOV in deg (default: 70.0)")
     parser.add_argument("--video-speed", type=float, default=6.0, help="Tour speed in m/s (default: 6.0)")
     parser.add_argument("--video-max-sec", type=float, default=45.0, help="Max video duration in sec (default: 45.0)")
     parser.add_argument("--video-height-offset", type=float, default=0.5, help="Camera Z offset above trajectory in m (default: 0.5)")
     parser.add_argument("--video-smooth", type=float, default=0.60, help="Gimbal damping smooth level 0..0.95 (default: 0.60)")
     parser.add_argument("--no-traj", action="store_true", help="Disable 3D trajectory line overlay in exported video")
     parser.add_argument("--no-minimap", action="store_true", help="Disable 2D BEV minimap overlay in exported video")
+    parser.add_argument("--clean-style", action="store_true", help="Use minimal engineering HUD instead of sci-fi showcase style")
+    parser.add_argument("--no-scan-sweep", action="store_true", help="Disable neural depth laser scan sweep effect")
     args = parser.parse_args()
 
     if args.export_video is not None:
@@ -2007,6 +2615,8 @@ def main():
             smooth=args.video_smooth,
             overlay_traj=not args.no_traj,
             show_minimap=not args.no_minimap,
+            tech_style=not args.clean_style,
+            scan_sweep=not args.no_scan_sweep,
         )
         return
 

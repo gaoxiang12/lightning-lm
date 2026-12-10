@@ -89,16 +89,18 @@ struct GSParams {
 
     // Auto tour video export after 3DGS reconstruction
     bool save_tour_video = true;
-    int tour_video_width = 960;
+    int tour_video_width = 1280;
     int tour_video_height = 720;
     int tour_video_fps = 30;
-    double tour_video_fov = 65.0;
+    double tour_video_fov = 70.0;
     double tour_video_speed = 6.0;
     double tour_video_max_sec = 45.0;
     double tour_video_height_offset = 0.5;
     double tour_video_smooth = 0.60;
     bool tour_video_overlay_traj = true;
     bool tour_video_minimap = true;
+    bool tour_video_tech_style = true;
+    bool tour_video_scan_sweep = true;
 
     // Hybrid Planar-NDT Differentiable Texture Atlas parameters
     bool use_planar_atlas = false;
@@ -206,6 +208,8 @@ struct GSParams {
         if (gs["tour_video_smooth"]) tour_video_smooth = gs["tour_video_smooth"].as<double>();
         if (gs["tour_video_overlay_traj"]) tour_video_overlay_traj = gs["tour_video_overlay_traj"].as<bool>();
         if (gs["tour_video_minimap"]) tour_video_minimap = gs["tour_video_minimap"].as<bool>();
+        if (gs["tour_video_tech_style"]) tour_video_tech_style = gs["tour_video_tech_style"].as<bool>();
+        if (gs["tour_video_scan_sweep"]) tour_video_scan_sweep = gs["tour_video_scan_sweep"].as<bool>();
 
         if (gs["use_planar_atlas"]) use_planar_atlas = gs["use_planar_atlas"].as<bool>();
         if (gs["planar_atlas_include_walls"])

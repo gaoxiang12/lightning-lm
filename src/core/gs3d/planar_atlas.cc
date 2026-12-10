@@ -523,54 +523,82 @@ void PlanarAtlas::WarmStartAndAutoPunch(const std::vector<std::shared_ptr<Camera
     const int n_cams = static_cast<int>(train_cams.size());
     auto gpu_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
 
-    // 1. Precompute ray-plane hits & multi-view weighted back-projection initialization of tex_coarse
-    std::vector<PlanarHitResult> hits(n_cams);
-    std::vector<torch::Tensor> unocc_masks(n_cams);
-    std::vector<torch::Tensor> gt_imgs_gpu(n_cams);
+    // Estimate per-camera GPU cache footprint (~15 MB/cam at 640x512).
+    // On large scenes / 8-12GB GPUs, stream IntersectRays (~0.15ms CUDA kernel) on the fly to stay O(1) VRAM.
+    size_t est_cache_bytes = 0;
+    for (int i = 0; i < n_cams; ++i) {
+        const size_t npix = static_cast<size_t>(train_cams[i]->image_width_) * train_cams[i]->image_height_;
+        est_cache_bytes += npix * 12 * sizeof(float);  // hit(8) + unocc(1) + rgb(3)
+    }
+    const bool cache_on_gpu = (est_cache_bytes <= (1536ULL * 1024ULL * 1024ULL));
+    if (!cache_on_gpu) {
+        LOG(INFO) << "[PlanarAtlas] Streaming WarmStartAndAutoPunch on the fly (n_cams=" << n_cams
+                  << ", est_cache=" << (est_cache_bytes / (1024 * 1024)) << " MiB > 1536 MiB limit)";
+    }
 
-    auto init_sum = torch::zeros({3, static_cast<int64_t>(H_a_) * W_a_}, gpu_f32);
-    auto init_w = torch::zeros({1, static_cast<int64_t>(H_a_) * W_a_}, gpu_f32);
+    auto compute_cam_view = [&](int i, PlanarHitResult& out_hit, torch::Tensor& out_unocc, torch::Tensor& out_gt) {
+        const auto& cam = train_cams[i];
+        Eigen::Matrix3f R_wc = cam->R_cw_.transpose().cast<float>();
+        Eigen::Vector3f t_wc = (-R_wc * cam->t_cw_.cast<float>());
+        Eigen::Matrix<float, 3, 3, Eigen::RowMajor> R_row = R_wc;
+        auto R_gpu = torch::from_blob(R_row.data(), {3, 3}, torch::kFloat32).to(torch::kCUDA);
+        auto t_gpu = torch::from_blob(t_wc.data(), {3}, torch::kFloat32).to(torch::kCUDA);
+
+        out_hit = IntersectRays(R_gpu, t_gpu, cam->image_width_, cam->image_height_,
+                                static_cast<float>(cam->fx_), static_cast<float>(cam->fy_),
+                                static_cast<float>(cam->cx_), static_cast<float>(cam->cy_));
+        out_gt = cam->original_image_.to(torch::kCUDA, /*non_blocking=*/true).clamp(0.0f, 1.0f);
+
+        auto hit_b = out_hit.hit_mask > 0.5f;
+        if (cam->original_depth_.defined() && cam->original_depth_.numel() == cam->image_width_ * cam->image_height_) {
+            auto gt_d = cam->original_depth_.to(torch::kCUDA, /*non_blocking=*/true)
+                            .view({cam->image_height_, cam->image_width_});
+            auto not_fg_occ = (gt_d <= 0.1f) | (gt_d >= out_hit.depth - 0.35f);
+            hit_b = hit_b & not_fg_occ;
+        }
+        out_unocc = hit_b.to(torch::kFloat32);
+    };
+
+    // 1. Precompute ray-plane hits & multi-view weighted back-projection initialization of tex_coarse
+    std::vector<PlanarHitResult> hits;
+    std::vector<torch::Tensor> unocc_masks;
+    std::vector<torch::Tensor> gt_imgs_gpu;
+    if (cache_on_gpu) {
+        hits.resize(n_cams);
+        unocc_masks.resize(n_cams);
+        gt_imgs_gpu.resize(n_cams);
+    }
 
     {
         torch::NoGradGuard no_grad;
+        auto init_sum = torch::zeros({3, static_cast<int64_t>(H_a_) * W_a_}, gpu_f32);
+        auto init_w = torch::zeros({1, static_cast<int64_t>(H_a_) * W_a_}, gpu_f32);
+
         for (int i = 0; i < n_cams; ++i) {
-            const auto& cam = train_cams[i];
-            Eigen::Matrix3f R_wc = cam->R_cw_.transpose().cast<float>();
-            Eigen::Vector3f t_wc = (-R_wc * cam->t_cw_.cast<float>());
-            Eigen::Matrix<float, 3, 3, Eigen::RowMajor> R_row = R_wc;
-            auto R_gpu = torch::from_blob(R_row.data(), {3, 3}, torch::kFloat32).to(torch::kCUDA);
-            auto t_gpu = torch::from_blob(t_wc.data(), {3}, torch::kFloat32).to(torch::kCUDA);
+            PlanarHitResult hit_loc;
+            torch::Tensor unocc_loc, gt_loc;
+            compute_cam_view(i, hit_loc, unocc_loc, gt_loc);
 
-            hits[i] = IntersectRays(R_gpu, t_gpu, cam->image_width_, cam->image_height_,
-                                    static_cast<float>(cam->fx_), static_cast<float>(cam->fy_),
-                                    static_cast<float>(cam->cx_), static_cast<float>(cam->cy_));
-
-            auto gt_img = cam->original_image_.to(torch::kCUDA, /*non_blocking=*/true).clamp(0.0f, 1.0f);
-            gt_imgs_gpu[i] = gt_img;
-
-            // Use aligned depth supervision (if available) to exclude obvious foreground objects from warm-start
-            auto hit_b = hits[i].hit_mask > 0.5f;
-            if (cam->original_depth_.defined() && cam->original_depth_.numel() == cam->image_width_ * cam->image_height_) {
-                auto gt_d = cam->original_depth_.to(torch::kCUDA, /*non_blocking=*/true).view({cam->image_height_, cam->image_width_});
-                auto not_fg_occ = (gt_d <= 0.1f) | (gt_d >= hits[i].depth - 0.35f);
-                hit_b = hit_b & not_fg_occ;
-            }
-            unocc_masks[i] = hit_b.to(torch::kFloat32);
-
-            auto idx = torch::nonzero(hit_b.view({-1})).squeeze(1);
+            auto idx = torch::nonzero((unocc_loc > 0.5f).view({-1})).squeeze(1);
             if (idx.numel() > 0) {
-                auto uv_h = hits[i].uv.view({-1, 2}).index_select(0, idx);
+                auto uv_h = hit_loc.uv.view({-1, 2}).index_select(0, idx);
                 auto ax = (((uv_h.select(1, 0) + 1.0f) * 0.5f * static_cast<float>(W_a_)).to(torch::kInt64))
                               .clamp(0, W_a_ - 1);
                 auto ay = (((uv_h.select(1, 1) + 1.0f) * 0.5f * static_cast<float>(H_a_)).to(torch::kInt64))
                               .clamp(0, H_a_ - 1);
                 auto flat_t = ay * W_a_ + ax;
-                auto dep_h = hits[i].depth.view({-1}).index_select(0, idx).clamp_min(1.0f);
-                auto mw_h = hits[i].mip_fine_w.view({-1}).index_select(0, idx).clamp_min(0.1f);
+                auto dep_h = hit_loc.depth.view({-1}).index_select(0, idx).clamp_min(1.0f);
+                auto mw_h = hit_loc.mip_fine_w.view({-1}).index_select(0, idx).clamp_min(0.1f);
                 auto w_p = (mw_h / dep_h).unsqueeze(0);
-                auto gt_pix = gt_img.view({3, -1}).index_select(1, idx);
+                auto gt_pix = gt_loc.view({3, -1}).index_select(1, idx);
                 init_sum.index_add_(1, flat_t, gt_pix * w_p);
                 init_w.index_add_(1, flat_t, w_p);
+            }
+
+            if (cache_on_gpu) {
+                hits[i] = std::move(hit_loc);
+                unocc_masks[i] = std::move(unocc_loc);
+                gt_imgs_gpu[i] = std::move(gt_loc);
             }
         }
 
@@ -593,11 +621,26 @@ void PlanarAtlas::WarmStartAndAutoPunch(const std::vector<std::shared_ptr<Camera
     for (int ep = 0; ep < opt_.warm_epochs; ++ep) {
         std::shuffle(order.begin(), order.end(), rng);
         for (int ci : order) {
-            auto mask = unocc_masks[ci];
-            auto denom = mask.sum();
+            PlanarHitResult hit_loc;
+            torch::Tensor mask_loc, gt_loc;
+            const PlanarHitResult* hit_ptr = nullptr;
+            const torch::Tensor* mask_ptr = nullptr;
+            const torch::Tensor* gt_ptr = nullptr;
+            if (cache_on_gpu) {
+                hit_ptr = &hits[ci];
+                mask_ptr = &unocc_masks[ci];
+                gt_ptr = &gt_imgs_gpu[ci];
+            } else {
+                torch::NoGradGuard ng;
+                compute_cam_view(ci, hit_loc, mask_loc, gt_loc);
+                hit_ptr = &hit_loc;
+                mask_ptr = &mask_loc;
+                gt_ptr = &gt_loc;
+            }
+            auto denom = mask_ptr->sum();
             if (denom.item<float>() < 100.0f) continue;
-            auto c_pl = SampleRGB(hits[ci]);
-            auto l1_p = (torch::abs(c_pl - gt_imgs_gpu[ci]) * mask.unsqueeze(0)).sum() / (denom * 3.0f);
+            auto c_pl = SampleRGB(*hit_ptr);
+            auto l1_p = (torch::abs(c_pl - *gt_ptr) * mask_ptr->unsqueeze(0)).sum() / (denom * 3.0f);
             auto loss = l1_p + static_cast<float>(opt_.tv_weight) * TvLoss();
             opt_warm->zero_grad();
             loss.backward();
@@ -605,6 +648,7 @@ void PlanarAtlas::WarmStartAndAutoPunch(const std::vector<std::shared_ptr<Camera
             ClampParams();
         }
     }
+    opt_warm.reset();
 
     // 3. Automatic High-Residual Glass / Parallax Hole-Punching on walls
     double punched_pct = 0.0;
@@ -622,12 +666,27 @@ void PlanarAtlas::WarmStartAndAutoPunch(const std::vector<std::shared_ptr<Camera
         auto err_cnt = torch::zeros({static_cast<int64_t>(H_a_) * W_a_}, gpu_f32);
 
         for (int i = 0; i < n_cams; ++i) {
-            auto mask_b = unocc_masks[i] > 0.5f;
+            PlanarHitResult hit_loc;
+            torch::Tensor mask_loc, gt_loc;
+            const PlanarHitResult* hit_ptr = nullptr;
+            const torch::Tensor* mask_ptr = nullptr;
+            const torch::Tensor* gt_ptr = nullptr;
+            if (cache_on_gpu) {
+                hit_ptr = &hits[i];
+                mask_ptr = &unocc_masks[i];
+                gt_ptr = &gt_imgs_gpu[i];
+            } else {
+                compute_cam_view(i, hit_loc, mask_loc, gt_loc);
+                hit_ptr = &hit_loc;
+                mask_ptr = &mask_loc;
+                gt_ptr = &gt_loc;
+            }
+            auto mask_b = *mask_ptr > 0.5f;
             auto idx = torch::nonzero(mask_b.view({-1})).squeeze(1);
             if (idx.numel() == 0) continue;
-            auto c_pl = SampleRGB(hits[i]);
-            auto pix_l1 = torch::abs(c_pl - gt_imgs_gpu[i]).mean(0).view({-1}).index_select(0, idx);
-            auto uv_h = hits[i].uv.view({-1, 2}).index_select(0, idx);
+            auto c_pl = SampleRGB(*hit_ptr);
+            auto pix_l1 = torch::abs(c_pl - *gt_ptr).mean(0).view({-1}).index_select(0, idx);
+            auto uv_h = hit_ptr->uv.view({-1, 2}).index_select(0, idx);
             auto ax = (((uv_h.select(1, 0) + 1.0f) * 0.5f * static_cast<float>(W_a_)).to(torch::kInt64))
                           .clamp(0, W_a_ - 1);
             auto ay = (((uv_h.select(1, 1) + 1.0f) * 0.5f * static_cast<float>(H_a_)).to(torch::kInt64))
