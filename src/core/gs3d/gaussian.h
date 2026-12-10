@@ -239,6 +239,7 @@ class GaussianModel {
     std::shared_ptr<lightning::gs3d::PlanarAtlas> planar_atlas_;
     double planar_atlas_tv_weight_ = 0.008;
     double planar_atlas_floater_reg_ = 0.006;
+    double planar_atlas_alpha_bin_weight_ = 0.002;
 
     bool is_init_;
     torch::Tensor bg_;

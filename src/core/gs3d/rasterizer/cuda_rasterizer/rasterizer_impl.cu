@@ -238,6 +238,7 @@ CudaRasterizer::GeometryState CudaRasterizer::GeometryState::fromChunk(char*& ch
 {
 	GeometryState geom;
 	obtain(chunk, geom.depths, P, 128);
+	obtain(chunk, geom.depth_grads, P, 128);
 	obtain(chunk, geom.clamped, P * 3, 128);
 	obtain(chunk, geom.internal_radii, P, 128);
 	obtain(chunk, geom.means2D, P, 128);
@@ -356,7 +357,8 @@ std::tuple<int,int> CudaRasterizer::Rasterizer::forward(
 	const float* freespace_cut_depth,
 	float* out_distortion,
 	float* out_freespace,
-	float* out_max_weight) 
+	float* out_max_weight,
+	const float* plane_cut_depth) 
 {
 	if (NUM_CHAFFELS != 3 && colors_precomp == nullptr) 
 	{ 
@@ -401,6 +403,7 @@ std::tuple<int,int> CudaRasterizer::Rasterizer::forward(
 		radii,
 		geomState.means2D,
 		geomState.depths,
+		geomState.depth_grads,
 		geomState.cov3D,
 		geomState.rgb,
 		geomState.conic_opacity,
@@ -481,6 +484,7 @@ std::tuple<int,int> CudaRasterizer::Rasterizer::forward(
 		width, height,
 		geomState.means2D,
 		geomState.depths,
+		geomState.depth_grads,
 		feature_ptr,
 		geomState.conic_opacity,
 		imgState.n_contrib,
@@ -492,7 +496,8 @@ std::tuple<int,int> CudaRasterizer::Rasterizer::forward(
 		record_samples ? imgState.pixel_B_tot : nullptr,
 		out_freespace,
 		out_max_weight,
-		no_color), debug)
+		no_color,
+		plane_cut_depth), debug)
 
 	if (record_samples) 
 	{
@@ -587,6 +592,7 @@ void CudaRasterizer::Rasterizer::backward(
 		background,
 		geomState.means2D,
 		geomState.depths,
+		geomState.depth_grads,
 		geomState.conic_opacity,
 		feature_ptr,
 		imgState.n_contrib,

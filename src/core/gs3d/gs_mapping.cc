@@ -1272,6 +1272,9 @@ struct GSMapping::Impl {
             pa_opt.atlas_lr = params_.planar_atlas_lr;
             pa_opt.tv_weight = params_.planar_atlas_tv_weight;
             pa_opt.floater_reg_weight = params_.planar_atlas_floater_reg;
+            pa_opt.use_soft_alpha = params_.planar_atlas_use_soft_alpha;
+            pa_opt.alpha_lr = params_.planar_atlas_alpha_lr;
+            pa_opt.alpha_bin_weight = params_.planar_atlas_alpha_bin_weight;
 
             std::vector<Eigen::Vector3d> train_cam_pos;
             train_cam_pos.reserve(dataset_->train_cameras_.size());

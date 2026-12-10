@@ -104,6 +104,7 @@ namespace FORWARD
 		int* radii,
 		float2* points_xy_image,
 		float* depths,
+		float4* depth_grads,
 		float* cov3Ds,
 		float* colors,
 		float4* conic_opacity,
@@ -124,6 +125,7 @@ namespace FORWARD
 		int W, int H,
 		const float2* points_xy_image,
 		const float* depth,
+		const float4* depth_grads,
 		const float* features,
 		const float4* conic_opacity,
 		uint32_t* n_contrib,
@@ -137,7 +139,8 @@ namespace FORWARD
 		float* out_B_tot,
 		float* out_freespace,
 		float* out_max_weight,
-		bool no_color);
+		bool no_color,
+		const float* plane_cut_depth = nullptr);
 }
 
 

@@ -78,7 +78,7 @@ __device__ glm::vec3 computeColorFromSH(int idx, int deg, int max_coeffs, const 
 
 __device__ float3 computeCov2D(const float3& mean, float focal_x, float focal_y, float tan_fovx, float tan_fovy, 
 							   float limx_neg, float limx_pos, float limy_neg, float limy_pos, const float* cov3D, const float* viewmatrix,
-							   bool use_mip_filter, float& out_comp)
+							   bool use_mip_filter, float& out_comp, float3& out_cov_z)
 {
 	float3 t = transformPoint4x3(mean, viewmatrix);
 
@@ -87,10 +87,12 @@ __device__ float3 computeCov2D(const float3& mean, float focal_x, float focal_y,
 	t.x = min(limx_pos, max(limx_neg, txtz)) * t.z;
 	t.y = min(limy_pos, max(limy_neg, tytz)) * t.z;
 
+	// Full 3x3 affine Jacobian mapping camera-frame offsets to (pix_x, pix_y, z_c)
+	// so cov = T^T * Sigma_w * T gives both 2D screen covariance AND RaDe-GS (c_xz, c_yz, sigma_zz) for free!
 	glm::mat3 J = glm::mat3(
 		focal_x / t.z, 0.0f, -(focal_x * t.x) / (t.z * t.z),
 		0.0f, focal_y / t.z, -(focal_y * t.y) / (t.z * t.z),
-		0, 0, 0);
+		0, 0, 1.0f);
 
 	glm::mat3 W = glm::mat3(
 		viewmatrix[0], viewmatrix[4], viewmatrix[8],
@@ -109,6 +111,7 @@ __device__ float3 computeCov2D(const float3& mean, float focal_x, float focal_y,
 	const float a0 = float(cov[0][0]);
 	const float b0 = float(cov[0][1]);
 	const float c0 = float(cov[1][1]);
+	out_cov_z = { float(cov[0][2]), float(cov[1][2]), float(cov[2][2]) };
 	const float a = a0 + 0.3f;
 	const float c = c0 + 0.3f;
 	if (use_mip_filter) {
@@ -258,6 +261,7 @@ __global__ void preprocessCUDA(int P, int D, int M,
 	int* radii,
 	float2* points_xy_image,
 	float* depths,
+	float4* depth_grads,
 	float* cov3Ds,
 	float* rgb,
 	float4* conic_opacity,
@@ -296,7 +300,8 @@ __global__ void preprocessCUDA(int P, int D, int M,
 		for (int c = 0; c < 6; ++c) cov3D_dst[c] = cov3D_local[c];
 	}
 	float mip_comp = 1.0f;
-	float3 cov = computeCov2D(p_orig, focal_x, focal_y, tan_fovx, tan_fovy, limx_neg, limx_pos, limy_neg, limy_pos, cov3D_local, viewmatrix, use_mip_filter, mip_comp);
+	float3 cov_z = { 0.0f, 0.0f, 0.0f };
+	float3 cov = computeCov2D(p_orig, focal_x, focal_y, tan_fovx, tan_fovy, limx_neg, limx_pos, limy_neg, limy_pos, cov3D_local, viewmatrix, use_mip_filter, mip_comp, cov_z);
 
 	float det = (cov.x * cov.z - cov.y * cov.y);
 	if (det <= 0.0f) { active = false; }
@@ -325,7 +330,13 @@ __global__ void preprocessCUDA(int P, int D, int M,
 		rgb[idx * C + 2] = result.z;
 	}
 
+	// RaDe-GS conditional depth plane: z*(pix) = z_c - (g_zx * d.x + g_zy * d.y), clamped to +/- max_dz
+	const float g_zx = conic.x * cov_z.x + conic.y * cov_z.y;
+	const float g_zy = conic.y * cov_z.x + conic.z * cov_z.y;
+	const float max_dz = fminf(2.5f * sqrtf(fmaxf(cov_z.z, 0.0f)), 0.35f * fmaxf(p_view.z, 0.1f));
+
 	depths[idx] = p_view.z;
+	depth_grads[idx] = { g_zx, g_zy, max_dz, 0.0f };
 	radii[idx] = my_radius;
 	points_xy_image[idx] = point_image;
 	conic_opacity[idx] = co;
@@ -343,6 +354,7 @@ renderCUDA(
 	int W, int H,
 	const float2* __restrict__ points_xy_image, 
 	const float* __restrict__ depths,
+	const float4* __restrict__ depth_grads,
 	const float* __restrict__ features,
 	const float4* __restrict__ conic_opacity,
 	uint32_t* __restrict__ n_contrib,
@@ -356,7 +368,8 @@ renderCUDA(
 	float* __restrict__ out_B_tot,
 	float* __restrict__ out_freespace,
 	float* __restrict__ out_max_weight,
-	bool no_color) 
+	bool no_color,
+	const float* __restrict__ plane_cut_depth) 
 {
 	// Identify current tile and associated min/max pixel range.
 	auto block = cg::this_thread_block();
@@ -401,6 +414,7 @@ renderCUDA(
 	__shared__ float2 collected_xy[BLOCK_SIZE];
 	__shared__ float4 collected_conic_opacity[BLOCK_SIZE];
 	__shared__ float collected_depth[BLOCK_SIZE];
+	__shared__ float4 collected_depth_grad[BLOCK_SIZE];
 
 	// Initialize helper variables
 	float T = 1.0f;
@@ -409,10 +423,13 @@ renderCUDA(
 	uint32_t contributor_real = 0;
 	float C[CHANNELS] = { 0 };
 	float depth_render = 0.f;
+	float depth_median = 0.f;
+	bool has_median = false;
 	float dist_B = 0.f;
 	float dist_acc = 0.f;
 	float fs_occ = 0.f;
 	const float d_cut = (inside && freespace_cut_depth != nullptr) ? freespace_cut_depth[pix_id] : 0.f;
+	const float d_plane_cut = (inside && plane_cut_depth != nullptr) ? plane_cut_depth[pix_id] : 0.f;
 
 	// Iterate over batches until all done or range is complete
 	for (int i = 0; i < rounds; i++, toDo -= BLOCK_SIZE) 
@@ -431,6 +448,7 @@ renderCUDA(
 			collected_xy[block.thread_rank()] = points_xy_image[coll_id];
 			collected_conic_opacity[block.thread_rank()] = conic_opacity[coll_id];
 			collected_depth[block.thread_rank()] = depths[coll_id];
+			collected_depth_grad[block.thread_rank()] = depth_grads[coll_id];
 		}
 		block.sync();
 
@@ -457,6 +475,16 @@ renderCUDA(
 
 			// Keep track of current position in range
 			contributor++;
+
+			// Early-Z planar surface occlusion cutoff: splats are sorted front-to-back,
+			// so the first splat behind the opaque PlanarAtlas depth terminates this pixel cleanly
+			// (backward.cu automatically stops at n_contrib[pix_id] = last_contributor with exact grads).
+			const float z_g_early = collected_depth[j];
+			if (d_plane_cut > 0.0f && z_g_early > d_plane_cut)
+			{
+				done = true;
+				continue;
+			}
 
 			// Resample using conic matrix (cf. "Surface 
 			// Splatting" by Zwicker et al., 2001)
@@ -485,9 +513,17 @@ renderCUDA(
 				const int gid = collected_id[j];
 				for (int ch = 0; ch < CHANNELS; ch++) 
 					C[ch] += features[gid * CHANNELS + ch] * weight;
-				const float z_g = collected_depth[j];
+				// RaDe-GS ray-ellipsoid intersection depth along this pixel ray
+				const float4 dg = collected_depth_grad[j];
+				const float dz_raw = -(dg.x * d.x + dg.y * d.y);
+				const float dz = fminf(fmaxf(dz_raw, -dg.z), dg.z);
+				const float z_g = fmaxf(0.05f, collected_depth[j] + dz);
 				depth_render += z_g * weight;
-				const float m_g = z_g / (1.0f + fmaxf(z_g, 0.0f));
+				if (!has_median && test_T < 0.5f) {
+					depth_median = z_g;
+					has_median = true;
+				}
+				const float m_g = z_g / (1.0f + z_g);
 				const float A_prev = 1.0f - T;
 				dist_acc += 2.0f * weight * (m_g * A_prev - dist_B);
 				dist_B += weight * m_g;
@@ -515,7 +551,10 @@ renderCUDA(
 			n_contrib[pix_id] = last_contributor;
 			for (int ch = 0; ch < CHANNELS; ch++) 
 				out_color[ch * H * W + pix_id] = C[ch] + T * bg_color[ch];
-			out_depth[pix_id] = contributor_real ? depth_render / (1 - T) : 0.f;
+			// Training (record_samples=true): differentiable RaDe-GS expected depth (exact backward.cu).
+			// Inference / Eval (record_samples=false): RaDe-GS Median Depth (T=0.5) snapping to solid surfaces!
+			const float exp_depth = contributor_real ? depth_render / (1.0f - T) : 0.f;
+			out_depth[pix_id] = (!record_samples && has_median) ? depth_median : exp_depth;
 			if (out_distortion != nullptr) out_distortion[pix_id] = fmaxf(dist_acc, 0.f);
 			if (out_B_tot != nullptr) out_B_tot[pix_id] = dist_B;
 			if (out_freespace != nullptr) out_freespace[pix_id] = fs_occ;
@@ -544,6 +583,7 @@ void FORWARD::render( const dim3 grid, dim3 block, const uint2* ranges,
 	int W, int H,
 	const float2* means2D,
 	const float* depths,
+	const float4* depth_grads,
 	const float* colors,
 	const float4* conic_opacity,
 	uint32_t* n_contrib,
@@ -557,7 +597,8 @@ void FORWARD::render( const dim3 grid, dim3 block, const uint2* ranges,
 	float* out_B_tot,
 	float* out_freespace,
 	float* out_max_weight,
-	bool no_color) 
+	bool no_color,
+	const float* plane_cut_depth) 
 {
 	renderCUDA<NUM_CHAFFELS> <<<grid, block>>> (
 		ranges,
@@ -568,6 +609,7 @@ void FORWARD::render( const dim3 grid, dim3 block, const uint2* ranges,
 		W, H,
 		means2D,
 		depths,
+		depth_grads,
 		colors,
 		conic_opacity,
 		n_contrib,
@@ -581,7 +623,8 @@ void FORWARD::render( const dim3 grid, dim3 block, const uint2* ranges,
 		out_B_tot,
 		out_freespace,
 		out_max_weight,
-		no_color);
+		no_color,
+		plane_cut_depth);
 }
 
 void FORWARD::preprocess(int P, int D, int M,
@@ -608,6 +651,7 @@ void FORWARD::preprocess(int P, int D, int M,
 	int* radii,
 	float2* means2D,
 	float* depths,
+	float4* depth_grads,
 	float* cov3Ds,
 	float* rgb,
 	float4* conic_opacity,
@@ -640,6 +684,7 @@ void FORWARD::preprocess(int P, int D, int M,
 		radii,
 		means2D,
 		depths,
+		depth_grads,
 		cov3Ds,
 		rgb,
 		conic_opacity,

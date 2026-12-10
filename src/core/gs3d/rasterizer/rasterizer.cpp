@@ -61,7 +61,8 @@ GaussianRasterizerFunction::forward(
         /*save_for_backward=*/true,
         raster_settings.use_mip_filter_,
         raster_settings.freespace_cut_depth_,
-        raster_settings.track_max_weight_
+        raster_settings.track_max_weight_,
+        raster_settings.plane_cut_depth_
     );
     auto num_rendered = std::get<0>(rasterization_result);
     auto num_buckets = std::get<1>(rasterization_result);
@@ -262,7 +263,8 @@ GaussianRasterizer::forward(
             /*save_for_backward=*/false,
             raster_settings.use_mip_filter_,
             raster_settings.freespace_cut_depth_,
-            raster_settings.track_max_weight_
+            raster_settings.track_max_weight_,
+            raster_settings.plane_cut_depth_
         );
         return std::make_tuple(
             std::get<2>(rasterization_result),

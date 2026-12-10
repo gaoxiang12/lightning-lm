@@ -38,6 +38,7 @@ namespace CudaRasterizer
 	{
 		size_t scan_size;
 		float* depths;
+		float4* depth_grads;  // RaDe-GS per-Gaussian ray-ellipsoid depth plane (g_zx, g_zy, max_dz, 0)
 		char* scanning_space;
 		bool* clamped;
 		int* internal_radii;

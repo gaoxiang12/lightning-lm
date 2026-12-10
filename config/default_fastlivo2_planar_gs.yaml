@@ -144,10 +144,32 @@ gs3d:
   lambda_dssim: 0.2
   optimize_depth: true
   lambda_depth: 0.015
+  lambda_lidar_depth: 0.08
+  lambda_distortion: 0.005
+  lambda_freespace: 0.05
+  freespace_margin: 0.25
+  lambda_sh_reg: 0.002
+  lambda_free_opacity: 0.0005
+  use_mip_filter: true
+  mip_3d_filter_scale: 0.15
+  use_abs_grad: true
+  abs_grad_thresh: 0.00048
+  prune_single_view_free: true
+  blur_downweight: true
+  calib_prepass_views: 1500
+  ndt_completion_mv_check: true
   iteration_decay: false
 
-  apply_exposure: false
+  apply_exposure: true
   exposure_lr: 0.002
+  use_bilateral_grid: true
+  bilagrid_x: 12
+  bilagrid_y: 8
+  bilagrid_w: 8
+  bilagrid_lr: 0.005
+  bilagrid_tv_weight: 0.05
+  bilagrid_temp_weight: 0.05
+  bilagrid_id_weight: 0.05
   skybox_points_num: 0
   skybox_radius: 1000
 
@@ -191,6 +213,9 @@ gs3d:
   planar_atlas_warm_epochs: 6
   planar_atlas_auto_glass_punch: true
   planar_atlas_glass_l1_thresh: 0.068
-  planar_atlas_lr: 0.005
+  planar_atlas_lr: 0.012
   planar_atlas_tv_weight: 0.008
   planar_atlas_floater_reg: 0.006
+  planar_atlas_use_soft_alpha: true
+  planar_atlas_alpha_lr: 0.03
+  planar_atlas_alpha_bin_weight: 0.002

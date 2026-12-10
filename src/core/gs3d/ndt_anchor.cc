@@ -606,11 +606,107 @@ void NDTAnchorMap::RasterizePlanarForView(OfflineView& view, bool render_class_v
         }
     }
 
+    // 若存在 SAM 3 语义掩码，先执行 P0-2 几何门控保护（利用已去动态的 5cm 静态全局点云 + 图像照度）：
+    //   a) 暗光室内走廊/隧道或存在稠密静态激光回波的天花板/白墙，禁止误判为天空；
+    //   b) 与已去动态的静态地图深度高度一致的 "person" 连通域（如广场人物雕像/静物），豁免动态剔除。
+    const bool has_sam_sky = (!view.sky_mask.empty() && view.sky_mask.rows == H && view.sky_mask.cols == W);
+    const bool has_sam_dyn = (!view.dynamic_mask.empty() && view.dynamic_mask.rows == H && view.dynamic_mask.cols == W);
+
+    if (has_sam_sky && cv::countNonZero(view.sky_mask) > 0) {
+        bool cleared_dark = false;
+        if (!view.image_bgr.empty()) {
+            cv::Scalar bgr_m = cv::mean(view.image_bgr);
+            const double luma_m = 0.114 * bgr_m[0] + 0.587 * bgr_m[1] + 0.299 * bgr_m[2];
+            if (luma_m < 20.0) {
+                view.sky_mask.setTo(0);
+                cleared_dark = true;
+            }
+        }
+        if (!cleared_dark) {
+            cv::Mat static_hit = cv::Mat::zeros(H, W, CV_32FC1);
+            for (int y = 0; y < H; ++y) {
+                const float* mptr = view.map_depth.ptr<float>(y);
+                const float* pptr = view.planar_depth.ptr<float>(y);
+                float* hptr = static_hit.ptr<float>(y);
+                for (int x = 0; x < W; ++x) {
+                    if ((mptr[x] > 0.3f && mptr[x] < 35.0f) || (pptr[x] > 0.3f && pptr[x] < 35.0f)) {
+                        hptr[x] = 1.0f;
+                    }
+                }
+            }
+            cv::Mat static_dens;
+            cv::boxFilter(static_hit, static_dens, CV_32F, cv::Size(7, 7), cv::Point(-1, -1), true);
+            for (int y = 0; y < H; ++y) {
+                uint8_t* sp = view.sky_mask.ptr<uint8_t>(y);
+                const float* dp = static_dens.ptr<float>(y);
+                for (int x = 0; x < W; ++x) {
+                    if (sp[x] > 0 && dp[x] >= 0.35f) {
+                        sp[x] = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    if (has_sam_dyn && !view.sparse_depth.empty() && !view.map_depth.empty() &&
+        cv::countNonZero(view.dynamic_mask) > 0) {
+        cv::Mat labels;
+        const int n_comp = cv::connectedComponents(view.dynamic_mask, labels, 8, CV_32S);
+        if (n_comp > 1) {
+            // Erode by 4px to undo SAM3's 5px silhouette dilation so only interior core pixels are tested
+            cv::Mat k_erode = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(9, 9));
+            cv::Mat dyn_core;
+            cv::erode(view.dynamic_mask, dyn_core, k_erode);
+
+            std::vector<int> scan_hits(n_comp, 0);
+            std::vector<int> static_agree(n_comp, 0);
+            for (int y = 0; y < H; ++y) {
+                const uint8_t* cp = dyn_core.ptr<uint8_t>(y);
+                const int* lp = labels.ptr<int>(y);
+                const float* sp = view.sparse_depth.ptr<float>(y);
+                const float* mp = view.map_depth.ptr<float>(y);
+                for (int x = 0; x < W; ++x) {
+                    if (cp[x] == 0) continue;
+                    const int cid = lp[x];
+                    if (cid <= 0 || cid >= n_comp) continue;
+                    const float sd = sp[x];
+                    if (sd > 0.5f && sd < 35.0f) {
+                        scan_hits[cid]++;
+                        const float md = mp[x];
+                        if (md > 0.5f && md < 35.0f && std::abs(md - sd) < 0.35f) {
+                            static_agree[cid]++;
+                        }
+                    }
+                }
+            }
+            std::vector<uint8_t> exempt(n_comp, 0);
+            bool any_exempt = false;
+            for (int cid = 1; cid < n_comp; ++cid) {
+                if (scan_hits[cid] >= 8 &&
+                    static_cast<float>(static_agree[cid]) >= 0.65f * static_cast<float>(scan_hits[cid])) {
+                    exempt[cid] = 1;
+                    any_exempt = true;
+                }
+            }
+            if (any_exempt) {
+                for (int y = 0; y < H; ++y) {
+                    const int* lp = labels.ptr<int>(y);
+                    uint8_t* dp = view.dynamic_mask.ptr<uint8_t>(y);
+                    for (int x = 0; x < W; ++x) {
+                        const int cid = lp[x];
+                        if (cid > 0 && cid < n_comp && exempt[cid]) {
+                            dp[x] = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 若存在 SAM 3 语义掩码：
     //   1. dynamic_mask（行人）清除其上的 map_depth / fused_depth（防单帧行人点云污染背景深度与 PromptDA）；
     //   2. sky_mask（高置信度语义天空）清除误投影到天空区域的漂浮噪声 Planar/Map 深度（如残留动点/拖尾点云）！
-    const bool has_sam_sky = (!view.sky_mask.empty() && view.sky_mask.rows == H && view.sky_mask.cols == W);
-    if (!view.dynamic_mask.empty() && view.dynamic_mask.rows == H && view.dynamic_mask.cols == W) {
+    if (has_sam_dyn) {
         view.map_depth.setTo(0.0f, view.dynamic_mask > 0);
         view.fused_depth.setTo(0.0f, view.dynamic_mask > 0);
     }

@@ -50,7 +50,8 @@ RasterizeGaussiansCUDA(
 	const bool debug, const bool no_color = false, const bool save_for_backward = true,
 	const bool use_mip_filter = false,
 	const torch::Tensor& freespace_cut_depth = torch::Tensor(),
-	const bool track_max_weight = false);
+	const bool track_max_weight = false,
+	const torch::Tensor& plane_cut_depth = torch::Tensor());
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 RasterizeGaussiansBackwardCUDA(

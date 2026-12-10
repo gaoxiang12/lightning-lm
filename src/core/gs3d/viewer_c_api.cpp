@@ -250,6 +250,27 @@ int gs3d_viewer_render(void* handle,
         torch::Tensor rendered_depth;
         torch::Tensor rendered_final_T;
 
+        lightning::gs3d::PlanarHitResult hit;
+        torch::Tensor plane_cut_depth;
+        torch::Tensor planar_alpha;
+        const bool use_soft_alpha = want_planar && ctx->planar_atlas->Options().use_soft_alpha;
+        const float alpha_ez_thresh = want_planar ? ctx->planar_atlas->Options().alpha_early_z_thresh : 0.92f;
+        if (want_planar) {
+            auto R_gpu = torch::from_blob(const_cast<float*>(R_wc_row9), {3, 3}, torch::kFloat32).to(torch::kCUDA);
+            auto t_gpu = torch::from_blob(const_cast<float*>(t_wc_3), {3}, torch::kFloat32).to(torch::kCUDA);
+            hit = ctx->planar_atlas->IntersectRays(R_gpu, t_gpu, W, H, fx, fy, cx, cy);
+            if (use_soft_alpha) {
+                planar_alpha = ctx->planar_atlas->SampleAlpha(hit);
+            }
+            if (want_3dgs) {
+                auto opaque_hit = use_soft_alpha ? ((hit.hit_mask > 0.5f) & (planar_alpha >= alpha_ez_thresh))
+                                                 : (hit.hit_mask > 0.5f);
+                plane_cut_depth = torch::where(opaque_hit, hit.depth + 0.03f,
+                                               torch::zeros_like(hit.depth))
+                                      .contiguous();
+            }
+        }
+
         if (want_3dgs) {
             GaussianRasterizationSettings raster_settings(
                 cam.image_height_,
@@ -269,7 +290,11 @@ int gs3d_viewer_render(void* handle,
                 false,
                 false,
                 no_color,
-                0.0f);
+                0.0f,
+                false,
+                torch::Tensor(),
+                false,
+                plane_cut_depth);
 
             GaussianRasterizer rasterizer(raster_settings);
             torch::Tensor means2D = torch::empty({0}, ctx->means3D.options());
@@ -293,19 +318,19 @@ int gs3d_viewer_render(void* handle,
         }
 
         if (want_planar) {
-            auto R_gpu = torch::from_blob(const_cast<float*>(R_wc_row9), {3, 3}, torch::kFloat32).to(torch::kCUDA);
-            auto t_gpu = torch::from_blob(const_cast<float*>(t_wc_3), {3}, torch::kFloat32).to(torch::kCUDA);
-            auto hit = ctx->planar_atlas->IntersectRays(R_gpu, t_gpu, W, H, fx, fy, cx, cy);
             auto c_planar = no_color ? torch::zeros({3, H, W}, ctx->means3D.options())
                                      : ctx->planar_atlas->SampleRGB(hit);
             if (mode == 3) {
-                rendered_image = c_planar * hit.hit_mask.unsqueeze(0);
-                rendered_depth = torch::where(hit.hit_mask > 0.5f, hit.depth, torch::zeros_like(hit.depth)).unsqueeze(0);
+                auto vis_w = use_soft_alpha ? planar_alpha : hit.hit_mask;
+                rendered_image = c_planar * vis_w.unsqueeze(0);
+                rendered_depth = torch::where(vis_w > 0.1f, hit.depth, torch::zeros_like(hit.depth)).unsqueeze(0);
             } else {
-                auto [c_hyb, d_hyb] = lightning::gs3d::PlanarAtlas::CompositeHybrid(
-                    rendered_image, rendered_depth, rendered_final_T, c_planar, hit);
+                auto [c_hyb, d_hyb, T_hyb] = lightning::gs3d::PlanarAtlas::CompositeHybrid(
+                    rendered_image, rendered_depth, rendered_final_T, c_planar, hit,
+                    /*early_z_clipped=*/true, ctx->bg_color, planar_alpha, alpha_ez_thresh);
                 rendered_image = c_hyb;
                 rendered_depth = d_hyb;
+                (void)T_hyb;
             }
         }
 

@@ -75,7 +75,8 @@ RasterizeGaussiansCUDA(
     const bool debug, const bool no_color, const bool save_for_backward,
     const bool use_mip_filter,
     const torch::Tensor& freespace_cut_depth,
-    const bool track_max_weight) 
+    const bool track_max_weight,
+    const torch::Tensor& plane_cut_depth) 
 {
     if (means3D.ndimension() != 2 || means3D.size(1) != 3) 
     { 
@@ -103,6 +104,8 @@ RasterizeGaussiansCUDA(
                                        : torch::empty({0}, float_opts);
     const bool has_fs_cut = (freespace_cut_depth.defined() && freespace_cut_depth.numel() == H * W);
     torch::Tensor fs_cut_contig = has_fs_cut ? freespace_cut_depth.contiguous() : torch::Tensor();
+    const bool has_plane_cut = (plane_cut_depth.defined() && plane_cut_depth.numel() == H * W);
+    torch::Tensor plane_cut_contig = has_plane_cut ? plane_cut_depth.contiguous() : torch::Tensor();
     torch::Tensor out_freespace = (!no_color && has_fs_cut)
                                       ? torch::zeros({H, W}, float_opts)
                                       : torch::empty({0}, float_opts);
@@ -160,7 +163,8 @@ RasterizeGaussiansCUDA(
             has_fs_cut ? fs_cut_contig.data_ptr<float>() : nullptr,
             (out_distortion.numel() > 0) ? out_distortion.data_ptr<float>() : nullptr,
             (out_freespace.numel() > 0) ? out_freespace.data_ptr<float>() : nullptr,
-            (out_max_weight.numel() > 0) ? out_max_weight.data_ptr<float>() : nullptr);
+            (out_max_weight.numel() > 0) ? out_max_weight.data_ptr<float>() : nullptr,
+            has_plane_cut ? plane_cut_contig.data_ptr<float>() : nullptr);
             
         rendered = std::get<0>(tup);
         num_buckets = std::get<1>(tup);

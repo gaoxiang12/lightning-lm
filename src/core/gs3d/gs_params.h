@@ -154,6 +154,9 @@ struct GSParams {
     double planar_atlas_lr = 0.015;
     double planar_atlas_tv_weight = 0.008;
     double planar_atlas_floater_reg = 0.006;
+    bool planar_atlas_use_soft_alpha = true;
+    double planar_atlas_alpha_lr = 0.03;
+    double planar_atlas_alpha_bin_weight = 0.002;
 
     bool LoadFromYaml(const YAML::Node& root) {
         if (!root["gs3d"]) {
@@ -304,6 +307,11 @@ struct GSParams {
         if (gs["planar_atlas_lr"]) planar_atlas_lr = gs["planar_atlas_lr"].as<double>();
         if (gs["planar_atlas_tv_weight"]) planar_atlas_tv_weight = gs["planar_atlas_tv_weight"].as<double>();
         if (gs["planar_atlas_floater_reg"]) planar_atlas_floater_reg = gs["planar_atlas_floater_reg"].as<double>();
+        if (gs["planar_atlas_use_soft_alpha"])
+            planar_atlas_use_soft_alpha = gs["planar_atlas_use_soft_alpha"].as<bool>();
+        if (gs["planar_atlas_alpha_lr"]) planar_atlas_alpha_lr = gs["planar_atlas_alpha_lr"].as<double>();
+        if (gs["planar_atlas_alpha_bin_weight"])
+            planar_atlas_alpha_bin_weight = gs["planar_atlas_alpha_bin_weight"].as<double>();
 
         return true;
     }

@@ -410,6 +410,7 @@ PerGaussianRenderCUDA(
 	const float* __restrict__ bg_color,
 	const float2* __restrict__ points_xy_image,
 	const float* __restrict__ points_depths,
+	const float4* __restrict__ points_depth_grads,
 	const float4* __restrict__ conic_opacity,
 	const float* __restrict__ colors,
 	const uint32_t* __restrict__ n_contrib,
@@ -466,6 +467,7 @@ PerGaussianRenderCUDA(
 	float4 con_o = {0.0f, 0.0f, 0.0f, 0.0f};
 	float c[C] = {0.0f};
 	float depth = 0.f;
+	float4 dg = {0.0f, 0.0f, 0.0f, 0.0f};
 	if (valid_splat) 
 	{
 		gaussian_idx = point_list[splat_idx_global];
@@ -474,6 +476,7 @@ PerGaussianRenderCUDA(
 		for (int ch = 0; ch < C; ++ch)
 			c[ch] = colors[gaussian_idx * C + ch];
 		depth = points_depths[gaussian_idx];
+		dg = points_depth_grads[gaussian_idx];
 	}
 
 	// Gradient accumulation variables
@@ -669,18 +672,24 @@ PerGaussianRenderCUDA(
 				Register_dL_dcolors[ch] += dchannel_dcolor * dL_dchannel;
 				dL_dalpha += ((c[ch] * T) - alpha_inverse * (-ar[ch])) * dL_dchannel;
 			}
-			ad += T * alpha * depth;
+			// Exact RaDe-GS ray-ellipsoid intersection depth matching forward.cu
+			const float dz_raw = -(dg.x * d.x + dg.y * d.y);
+			const float dz = fminf(fmaxf(dz_raw, -dg.z), dg.z);
+			const float z_g = fmaxf(0.05f, depth + dz);
+			const float dz_g_dzc = (depth + dz > 0.05f) ? 1.0f : 0.0f;
+
+			ad += T * alpha * z_g;
 			const float &dL_dchannel = dL_dpixel_depth;
-			Register_dL_ddepth += dchannel_dcolor * dL_dchannel;
-			dL_dalpha += ((depth * T) - alpha_inverse * (-ad)) * dL_dchannel;
+			Register_dL_ddepth += dchannel_dcolor * dL_dchannel * dz_g_dzc;
+			dL_dalpha += ((z_g * T) - alpha_inverse * (-ad)) * dL_dchannel;
 			dL_dalpha -= alpha_inverse * dL_dT_term;
 
 			// Exact contract-space depth distortion backward (front-to-back prefix/suffix identity)
 			if (dL_dpix_dist_v != 0.0f) {
 				const float A_prev = 1.0f - T;
 				const float B_prev = am;
-				const float denom_z = 1.0f + fmaxf(depth, 0.0f);
-				const float m_g = depth / denom_z;
+				const float denom_z = 1.0f + z_g;
+				const float m_g = z_g / denom_z;
 				const float A_next = A_prev + dchannel_dcolor;
 				const float B_next = B_prev + dchannel_dcolor * m_g;
 				const float adist_next = adist + 2.0f * dchannel_dcolor * (m_g * A_prev - B_prev);
@@ -688,14 +697,14 @@ PerGaussianRenderCUDA(
 				const float P_i = 2.0f * adist_next - 2.0f * A_tot_p * B_next + 2.0f * B_tot_p * A_next;
 				const float S_i = 2.0f * D_tot_p - P_i;
 				dL_dalpha += dL_dpix_dist_v * (T * g_w - alpha_inverse * S_i);
-				const float dm_dz = (depth >= 0.0f) ? (1.0f / (denom_z * denom_z)) : 0.0f;
+				const float dm_dz = 1.0f / (denom_z * denom_z);
 				const float dD_dm = 2.0f * dchannel_dcolor * (2.0f * A_prev + dchannel_dcolor - A_tot_p);
-				Register_dL_ddepth += dL_dpix_dist_v * dD_dm * dm_dz;
+				Register_dL_ddepth += dL_dpix_dist_v * dD_dm * dm_dz * dz_g_dzc;
 				am = B_next;
 				adist = adist_next;
 			}
-			// Exact LiDAR free-space carving backward: d(1 - T_cut)/d(alpha_i) = T_cut / (1 - alpha_i) for z_i < d_cut
-			if (d_cut_p > 0.0f && depth < d_cut_p) {
+			// Exact LiDAR free-space carving backward: d(1 - T_cut)/d(alpha_i) = T_cut / (1 - alpha_i) for z_g < d_cut
+			if (d_cut_p > 0.0f && z_g < d_cut_p) {
 				dL_dalpha += alpha_inverse * dL_dfs_term;
 			}
 			T *= (1.0f - alpha);
@@ -833,6 +842,7 @@ void BACKWARD::render(
 	const float* bg_color,
 	const float2* means2D,
 	const float* depths,
+	const float4* depth_grads,
 	const float4* conic_opacity,
 	const float* colors,
 	const uint32_t* n_contrib,
@@ -868,6 +878,7 @@ void BACKWARD::render(
 		bg_color,
 		means2D,
 		depths,
+		depth_grads,
 		conic_opacity,
 		colors,
 		n_contrib,

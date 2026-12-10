@@ -259,6 +259,7 @@ GaussianModel::GaussianModel(const lightning::gs3d::GSParams& prm) {
     cam_pose_lr_ = prm.cam_pose_lr;
     planar_atlas_tv_weight_ = prm.planar_atlas_tv_weight;
     planar_atlas_floater_reg_ = prm.planar_atlas_floater_reg;
+    planar_atlas_alpha_bin_weight_ = prm.planar_atlas_alpha_bin_weight;
 
     auto device_type = torch::kCUDA;
     GAUSSIAN_MODEL_INIT_TENSORS(device_type)
@@ -946,6 +947,8 @@ void GaussianModel::densifyAndPruneNDT(const torch::Tensor& avg_grad, float grad
         auto eligible = (avg_grad >= grad_thresh) & (cur_max_tan > 0.002f) & (parent_ndt_idx_ != -2);
         auto cand_idx = torch::nonzero(eligible).squeeze(1);
         if (planar_atlas_ && planar_atlas_->IsValid() && cand_idx.size(0) > 0) {
+            // Sync updated GPU alpha_atlas_ mask so wall regions that turned transparent allow 3DGS densification
+            planar_atlas_->SyncAlphaMaskToCPU();
             auto cand_wxyz = this->getXYZ().detach().index_select(0, cand_idx).to(torch::kCPU).contiguous();
             auto cand_cpu = cand_idx.to(torch::kCPU).contiguous();
             const float* wp = cand_wxyz.data_ptr<float>();
@@ -2427,6 +2430,12 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
                 loss = loss + static_cast<float>(pc->planar_atlas_floater_reg_) * pc->planar_atlas_->last_floater_reg_;
                 pc->planar_atlas_->last_floater_reg_ = torch::Tensor();
             }
+            if (has_planar_atlas && pc->planar_atlas_alpha_bin_weight_ > 0.0 &&
+                pc->planar_atlas_->last_alpha_bin_reg_.defined()) {
+                loss = loss +
+                       static_cast<float>(pc->planar_atlas_alpha_bin_weight_) * pc->planar_atlas_->last_alpha_bin_reg_;
+                pc->planar_atlas_->last_alpha_bin_reg_ = torch::Tensor();
+            }
 
             // Gentle canonical + spatial/luminance TV + temporal-smoothness regularization on exposure & pose jitter
             if (use_exp) {
@@ -2606,6 +2615,7 @@ void optimizeOfflineNDT(const std::shared_ptr<Dataset>& dataset, std::shared_ptr
     }
     if (has_planar_atlas) {
         pc->planar_atlas_->last_floater_reg_ = torch::Tensor();
+        pc->planar_atlas_->last_alpha_bin_reg_ = torch::Tensor();
     }
     pc->sh_degree_ = target_sh_degree;
     // Restore unscaled base LRs on sparse_optimizer_

@@ -133,30 +133,6 @@ render(const std::shared_ptr<Camera>& viewpoint_camera,
     float tanfovy = std::tan(viewpoint_camera->FoVy_ * 0.5f);  // h / (2 * fy)
     bool prefiltered = false;
     bool debug = false;
-    GaussianRasterizationSettings raster_settings(
-        viewpoint_camera->image_height_,
-        viewpoint_camera->image_width_,
-        tanfovx,
-        tanfovy,
-        viewpoint_camera->limx_neg_,
-        viewpoint_camera->limx_pos_,
-        viewpoint_camera->limy_neg_,
-        viewpoint_camera->limy_pos_,
-        bg_color,
-        scaling_modifier,
-        viewpoint_camera->world_view_transform_,
-        viewpoint_camera->full_proj_transform_,
-        pc->sh_degree_,
-        viewpoint_camera->camera_center_,
-        prefiltered,
-        debug,
-        no_color,
-        pc->lambda_erank_,
-        pc->use_mip_filter_,
-        freespace_cut_depth,
-        track_max_weight
-    );
-    GaussianRasterizer rasterizer(raster_settings);
 
     // Compute transformed means3D once (avoids 3x redundant NDT anchor transforms per iter)
     auto means3D = pc->getXYZ();  // (n, 3)
@@ -207,6 +183,63 @@ render(const std::shared_ptr<Camera>& viewpoint_camera,
             t_wc_eff = t_wc - torch::matmul(R_wc_eff, d_trans);
         }
     }
+
+    // Intersect PlanarAtlas BEFORE rasterizing 3DGS so CUDA Early-Z clips all Gaussians behind opaque planes
+    lightning::gs3d::PlanarHitResult planar_hit;
+    torch::Tensor plane_cut_depth;
+    torch::Tensor planar_hit_mask;
+    torch::Tensor planar_alpha;
+    const bool use_soft_alpha = use_planar && pc->planar_atlas_->Options().use_soft_alpha;
+    const float alpha_ez_thresh = use_planar ? pc->planar_atlas_->Options().alpha_early_z_thresh : 0.92f;
+    if (use_planar) {
+        planar_hit = pc->planar_atlas_->IntersectRays(
+            R_wc_eff, t_wc_eff,
+            viewpoint_camera->image_width_, viewpoint_camera->image_height_,
+            static_cast<float>(viewpoint_camera->fx_), static_cast<float>(viewpoint_camera->fy_),
+            static_cast<float>(viewpoint_camera->cx_), static_cast<float>(viewpoint_camera->cy_));
+        planar_hit_mask = planar_hit.hit_mask;
+        if (use_soft_alpha) {
+            planar_alpha = pc->planar_atlas_->SampleAlpha(planar_hit);
+            // Hard-clip behind-plane 3DGS ONLY where plane opacity >= alpha_ez_thresh;
+            // semi-transparent / punching wall regions allow background 3DGS to shine through!
+            auto opaque_hit = (planar_hit.hit_mask > 0.5f) & (planar_alpha.detach() >= alpha_ez_thresh);
+            plane_cut_depth = torch::where(opaque_hit, planar_hit.depth + 0.03f,
+                                           torch::zeros_like(planar_hit.depth))
+                                  .contiguous();
+        } else {
+            // +0.03m tolerance allows thin foreground relief sitting right on the plane while culling all behind-plane 3DGS
+            plane_cut_depth = torch::where(planar_hit.hit_mask > 0.5f, planar_hit.depth + 0.03f,
+                                           torch::zeros_like(planar_hit.depth))
+                                  .contiguous();
+        }
+    }
+
+    GaussianRasterizationSettings raster_settings(
+        viewpoint_camera->image_height_,
+        viewpoint_camera->image_width_,
+        tanfovx,
+        tanfovy,
+        viewpoint_camera->limx_neg_,
+        viewpoint_camera->limx_pos_,
+        viewpoint_camera->limy_neg_,
+        viewpoint_camera->limy_pos_,
+        bg_color,
+        scaling_modifier,
+        viewpoint_camera->world_view_transform_,
+        viewpoint_camera->full_proj_transform_,
+        pc->sh_degree_,
+        viewpoint_camera->camera_center_,
+        prefiltered,
+        debug,
+        no_color,
+        pc->lambda_erank_,
+        pc->use_mip_filter_,
+        freespace_cut_depth,
+        track_max_weight,
+        plane_cut_depth
+    );
+    GaussianRasterizer rasterizer(raster_settings);
+
     torch::Tensor dc = pc->getFeaturesDc();  // (n, 1, 3)
     torch::Tensor shs = pc->getFeaturesRest();  // (n, 15, 3)
     torch::Tensor colors_precomp; 
@@ -230,40 +263,36 @@ render(const std::shared_ptr<Camera>& viewpoint_camera,
     auto rendered_freespace = std::get<5>(rasterizer_result);
     auto max_weight = std::get<6>(rasterizer_result);
 
-    torch::Tensor planar_hit_mask;
     if (use_planar) {
-        auto hit = pc->planar_atlas_->IntersectRays(
-            R_wc_eff, t_wc_eff,
-            viewpoint_camera->image_width_, viewpoint_camera->image_height_,
-            static_cast<float>(viewpoint_camera->fx_), static_cast<float>(viewpoint_camera->fy_),
-            static_cast<float>(viewpoint_camera->cx_), static_cast<float>(viewpoint_camera->cy_));
-        planar_hit_mask = hit.hit_mask;
         if (torch::GradMode::is_enabled()) {
             auto d_fg_hw = rendered_depth.detach().squeeze(0);
             auto T_fg_hw = rendered_final_T.squeeze(0);
+            auto opaque_mask = use_soft_alpha
+                                   ? ((planar_hit.hit_mask > 0.5f) &
+                                      (planar_alpha.detach() >= pc->planar_atlas_->Options().alpha_cull_thresh))
+                                   : (planar_hit.hit_mask > 0.5f);
             auto near_plane_fg =
-                (hit.hit_mask > 0.5f) & (d_fg_hw > hit.depth - 0.22f) & (d_fg_hw < hit.depth + 0.08f);
+                opaque_mask & (d_fg_hw > planar_hit.depth - 0.22f) & (d_fg_hw < planar_hit.depth + 0.05f);
             pc->planar_atlas_->last_floater_reg_ =
                 ((1.0f - T_fg_hw) * near_plane_fg.to(torch::kFloat32)).mean();
+            if (use_soft_alpha && planar_alpha.defined()) {
+                auto hit_f = (planar_hit.hit_mask > 0.5f).to(torch::kFloat32);
+                pc->planar_atlas_->last_alpha_bin_reg_ =
+                    (planar_alpha * (1.0f - planar_alpha) * hit_f).sum() / hit_f.sum().clamp_min(1.0f);
+            }
         }
-        auto c_planar = pc->planar_atlas_->SampleRGB(hit);
-        auto [c_hyb, d_hyb] = lightning::gs3d::PlanarAtlas::CompositeHybrid(
-            rendered_image, rendered_depth, rendered_final_T, c_planar, hit);
+        auto c_planar = pc->planar_atlas_->SampleRGB(planar_hit);
+        auto [c_hyb, d_hyb, T_hyb] = lightning::gs3d::PlanarAtlas::CompositeHybrid(
+            rendered_image, rendered_depth, rendered_final_T, c_planar, planar_hit,
+            /*early_z_clipped=*/true, bg_color, planar_alpha, alpha_ez_thresh);
         rendered_image = c_hyb;
         rendered_depth = d_hyb;
-        // PlanarAtlas surfaces are opaque; zero residual transmittance on hit pixels so downstream sky compositing
-        // and exposure weighting see exact hybrid transmittance.
-        auto T_2d = (rendered_final_T.dim() == 3) ? rendered_final_T.squeeze(0) : rendered_final_T;
-        auto T_hyb = torch::where(planar_hit_mask > 0.5f, torch::zeros_like(T_2d), T_2d);
         rendered_final_T = (rendered_final_T.dim() == 3) ? T_hyb.unsqueeze(0) : T_hyb;
     }
 
     if (use_trained_exposure && !no_color) {
         auto T_2d = (rendered_final_T.dim() == 3) ? rendered_final_T.squeeze(0) : rendered_final_T;
         auto alpha_eff = (1.0f - T_2d).detach();
-        if (planar_hit_mask.defined()) {
-            alpha_eff = torch::where(planar_hit_mask > 0.5f, torch::ones_like(alpha_eff), alpha_eff);
-        }
 
         if (cam_bilateral_grid.defined() && cam_bilateral_grid.dim() == 4 && cam_bilateral_grid.size(0) == 12) {
             rendered_image = applyBilateralGrid(rendered_image, cam_bilateral_grid, alpha_eff);

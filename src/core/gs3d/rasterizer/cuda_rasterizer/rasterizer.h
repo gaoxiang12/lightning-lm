@@ -63,7 +63,8 @@ namespace CudaRasterizer {
 			const float* freespace_cut_depth = nullptr,
 			float* out_distortion = nullptr,
 			float* out_freespace = nullptr,
-			float* out_max_weight = nullptr);
+			float* out_max_weight = nullptr,
+			const float* plane_cut_depth = nullptr);
 
 		static void backward(
 			const int P, int D, int M, int R, int B,

@@ -36,6 +36,11 @@ struct PlanarAtlasOptions {
     double tv_weight = 0.008;        // TV regularization weight on fine texture residual
     double floater_reg_weight = 0.004;
     double atlas_lr = 0.015;
+    bool use_soft_alpha = true;       // P1-1: differentiable alpha_atlas_ channel for walls (smooth 3DGS handover)
+    double alpha_lr = 0.03;           // masked Adam LR for alpha_logit_
+    double alpha_bin_weight = 0.002;  // binarization regularizer mean(alpha * (1 - alpha)) on hit wall pixels
+    float alpha_early_z_thresh = 0.92f;  // alpha >= thresh gets hard CUDA Early-Z clipping
+    float alpha_cull_thresh = 0.85f;     // alpha >= thresh suppresses redundant 3DGS init/densification
     float min_depth = 0.3f;
     float max_depth = 65.0f;
 };
@@ -73,6 +78,8 @@ struct PlanarHitResult {
     torch::Tensor uv;          // [1, H, W, 2] float32 normalized [-1, 1] for grid_sample
     torch::Tensor dirs_u;      // [1, 3, H, W] float32 unit world ray direction
     torch::Tensor mip_fine_w;  // [1, 1, H, W] float32 footprint/grazing attenuation weight
+    torch::Tensor mip_lod;     // [1, 1, H, W] float32 continuous 4-level mip LOD in [0, 3]
+    torch::Tensor aniso_duv;   // [1, H, W, 2] float32 normalized major-axis anisotropic tap offset
 };
 
 // CUDA kernel launcher (implemented in planar_atlas_kernel.cu)
@@ -96,7 +103,9 @@ void LaunchPlanarIntersectRaysCUDA(
     float* out_depth,
     float* out_uv,
     float* out_dirs_u,
-    float* out_mip_w);
+    float* out_mip_w,
+    float* out_mip_lod,
+    float* out_aniso_duv);
 
 class PlanarAtlas {
    public:
@@ -122,14 +131,29 @@ class PlanarAtlas {
     /// Differentiable bilinear sampling of coarse + mip-weighted fine albedo + degree-1 SH residual
     torch::Tensor SampleRGB(const PlanarHitResult& hit) const;
 
-    /// Differentiable depth-aware hybrid compositing of non-planar 3DGS over planar texture
-    /// Returns {c_hybrid [3, H, W], d_hybrid [1, H, W]}
-    static std::pair<torch::Tensor, torch::Tensor> CompositeHybrid(
+    /// Differentiable bilinear sampling of plane opacity alpha_plane in (0, 1) on hit pixels (0 off-plane) [H, W]
+    torch::Tensor SampleAlpha(const PlanarHitResult& hit) const;
+
+    /// Sync GPU sigmoid(alpha_logit_) down to CPU cache for IsPointOnAtlas() densification/culling gating
+    void SyncAlphaMaskToCPU();
+
+    /// Differentiable depth-aware hybrid compositing of non-planar 3DGS over planar texture.
+    /// When early_z_clipped == true:
+    ///   - Pixels with alpha_plane >= alpha_early_z_thresh were hard-clipped by CUDA Early-Z at hit.depth + eps
+    ///     and use exact opaque front-to-back compositing: C = C_fg_strict + T_fg * C_planar.
+    ///   - Pixels with alpha_plane < alpha_early_z_thresh were NOT clipped, so c_fg contains full 3DGS
+    ///     (foreground + behind-plane) and blends smoothly via w_plane = T_to_plane * alpha_plane!
+    /// Returns {c_hybrid [3, H, W], d_hybrid [1, H, W], T_hybrid [H, W]}
+    static std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> CompositeHybrid(
         const torch::Tensor& c_fg,
         const torch::Tensor& d_fg,
         const torch::Tensor& T_fg,
         const torch::Tensor& c_planar,
-        const PlanarHitResult& hit);
+        const PlanarHitResult& hit,
+        bool early_z_clipped = false,
+        const torch::Tensor& bg_color = torch::Tensor(),
+        const torch::Tensor& alpha_plane = torch::Tensor(),
+        float alpha_early_z_thresh = 0.92f);
 
     /// Smooth L2 gradient + SH-1 regularization loss (for optional inspection)
     torch::Tensor TvLoss() const;
@@ -166,7 +190,9 @@ class PlanarAtlas {
     torch::Tensor tex_coarse_;       // [1, 3, H_a/4, W_a/4]
     torch::Tensor tex_fine_;         // [1, 3, H_a, W_a]
     torch::Tensor sh1_atlas_;        // [1, 9, H_a/16, W_a/16]
+    torch::Tensor alpha_logit_;      // [1, 1, H_a/4, W_a/4] differentiable opacity logit (walls optimizable, ground opaque)
     torch::Tensor last_floater_reg_; // scalar differentiable floater opacity regularizer from latest render()
+    torch::Tensor last_alpha_bin_reg_; // scalar differentiable binarization regularizer mean(alpha*(1-alpha))
 
    private:
     void PackAtlasAndUploadGPU();
@@ -180,6 +206,8 @@ class PlanarAtlas {
 
     // CPU single-canvas occupancy mask (CV_8UC1, H_a x W_a, 255=valid)
     cv::Mat atlas_occ_cpu_;
+    // CPU coarse alpha cache (CV_8UC1, H_a/4 x W_a/4, 0..255 = round(255 * sigmoid(alpha_logit_)))
+    cv::Mat atlas_alpha_cpu_;
 
     // GPU plane geometry buffers
     torch::Tensor plane_mu_gpu_;          // [M, 3]
@@ -191,8 +219,9 @@ class PlanarAtlas {
     torch::Tensor plane_texel_sizes_gpu_; // [M]
     torch::Tensor atlas_occ_u8_gpu_;      // [H_a, W_a] uint8
     torch::Tensor atlas_occ_f32_gpu_;     // [1, 1, H_a, W_a] float32
+    torch::Tensor alpha_wall_mask_c_;     // [1, 1, H_a/4, W_a/4] float32 (1.0 on non-ground walls, 0.0 on ground)
 
-    // Visibility-masked Adam states for tex_coarse_, tex_fine_, sh1_atlas_
+    // Visibility-masked Adam states for tex_coarse_, tex_fine_, sh1_atlas_, alpha_logit_
     struct MaskedAdamState {
         torch::Tensor m;
         torch::Tensor v;
@@ -201,6 +230,7 @@ class PlanarAtlas {
     MaskedAdamState opt_coarse_;
     MaskedAdamState opt_fine_;
     MaskedAdamState opt_sh1_;
+    MaskedAdamState opt_alpha_;
 };
 
 }  // namespace lightning::gs3d
