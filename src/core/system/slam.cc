@@ -6,6 +6,7 @@
 #include "core/g2p5/g2p5.h"
 #include "core/lio/laser_mapping.h"
 #include "core/loop_closing/loop_closing.h"
+#include "core/maps/dynamic_point_filter.h"
 #include "core/maps/tiled_map.h"
 #include "ui/pangolin_window.h"
 #include "wrapper/ros_utils.h"
@@ -14,6 +15,7 @@
 #include "core/gs3d/lidar_cam_sync.h"
 #endif
 
+#include <pcl/filters/voxel_grid.h>
 #include <yaml-cpp/yaml.h>
 #include <filesystem>
 #include <fstream>
@@ -42,6 +44,31 @@ bool SlamSystem::Init(const std::string& yaml_path) {
     options_.step_on_kf_ = yaml["system"]["step_on_kf"].as<bool>();
     if (yaml["system"]["with_3dgs"]) {
         options_.with_3dgs_ = yaml["system"]["with_3dgs"].as<bool>();
+    }
+    if (yaml["system"]["remove_dynamic_points"]) {
+        dynamic_filter_opt_.enable = yaml["system"]["remove_dynamic_points"].as<bool>();
+    }
+    if (yaml["dynamic_filter"]) {
+        const auto& df = yaml["dynamic_filter"];
+        if (df["enable"]) dynamic_filter_opt_.enable = df["enable"].as<bool>();
+        if (df["voxel_size"]) dynamic_filter_opt_.voxel_size = df["voxel_size"].as<float>();
+        if (df["planar_voxel_size"]) dynamic_filter_opt_.planar_voxel_size = df["planar_voxel_size"].as<float>();
+        if (df["ground_grid_size"]) dynamic_filter_opt_.ground_grid_size = df["ground_grid_size"].as<float>();
+        if (df["ground_protect_height"])
+            dynamic_filter_opt_.ground_protect_height = df["ground_protect_height"].as<float>();
+        if (df["max_dynamic_height"]) dynamic_filter_opt_.max_dynamic_height = df["max_dynamic_height"].as<float>();
+        if (df["min_range"]) dynamic_filter_opt_.min_range = df["min_range"].as<float>();
+        if (df["max_range"]) dynamic_filter_opt_.max_range = df["max_range"].as<float>();
+        if (df["hit_margin_base"]) dynamic_filter_opt_.hit_margin_base = df["hit_margin_base"].as<float>();
+        if (df["hit_margin_ratio"]) dynamic_filter_opt_.hit_margin_ratio = df["hit_margin_ratio"].as<float>();
+        if (df["max_ray_perp_dist"]) dynamic_filter_opt_.max_ray_perp_dist = df["max_ray_perp_dist"].as<float>();
+        if (df["min_incidence_sin"]) dynamic_filter_opt_.min_incidence_sin = df["min_incidence_sin"].as<float>();
+        if (df["min_free_votes"]) dynamic_filter_opt_.min_free_votes = df["min_free_votes"].as<int>();
+        if (df["free_to_occ_ratio"]) dynamic_filter_opt_.free_to_occ_ratio = df["free_to_occ_ratio"].as<float>();
+        if (df["max_static_occ_votes"]) dynamic_filter_opt_.max_static_occ_votes = df["max_static_occ_votes"].as<int>();
+        if (df["enable_cluster_grow"]) dynamic_filter_opt_.enable_cluster_grow = df["enable_cluster_grow"].as<bool>();
+        if (df["save_removed_pcd"]) dynamic_filter_opt_.save_removed_pcd = df["save_removed_pcd"].as<bool>();
+        if (df["max_threads"]) dynamic_filter_opt_.max_threads = df["max_threads"].as<int>();
     }
 
     if (options_.with_loop_closing_) {
@@ -238,14 +265,52 @@ void SlamSystem::SaveMap(const std::string& path) {
         std::filesystem::create_directories(save_path);
     }
 
-    // auto global_map_no_loop = lio_->GetGlobalMap(true);
-    auto global_map = lio_->GetGlobalMap(!options_.with_loop_closing_);
-    // auto global_map_raw = lio_->GetGlobalMap(!options_.with_loop_closing_, false, 0.1);
-
     const auto& all_kfs = lio_->GetAllKeyframes();
-    if (all_kfs.empty() || !global_map || global_map->empty()) {
-        LOG(ERROR) << "No keyframes or empty global map, skip saving.";
+    if (all_kfs.empty()) {
+        LOG(ERROR) << "No keyframes, skip saving.";
         return;
+    }
+
+    const bool use_lio_pose = !options_.with_loop_closing_;
+    bool need_hi_res_map = false;
+#ifdef LIGHTNING_ENABLE_3DGS
+    need_hi_res_map = (options_.with_3dgs_ && gs3d_ && gs3d_->IsOfflineNDTMode());
+#endif
+
+    CloudPtr global_map;
+    CloudPtr global_map_gs;
+    CloudPtr removed_dyn_cloud;
+    DynamicPointFilter dyn_filter(dynamic_filter_opt_);
+
+    if (need_hi_res_map) {
+        // 离线 3DGS 模式：先生成 5cm 高分辨率全局地图，统一执行一次动态点云剔除后同时供给 global.pcd / TiledMap / 3DGS
+        global_map_gs = lio_->GetGlobalMap(use_lio_pose, true, 0.05f);
+        if (!global_map_gs || global_map_gs->empty()) {
+            LOG(ERROR) << "Empty high-res global map, skip saving.";
+            return;
+        }
+        if (dynamic_filter_opt_.enable) {
+            global_map_gs = dyn_filter.Filter(global_map_gs, all_kfs, lio_->GetLidarToIMU(), use_lio_pose,
+                                              dynamic_filter_opt_.save_removed_pcd ? &removed_dyn_cloud : nullptr);
+        }
+        global_map.reset(new PointCloudType);
+        pcl::VoxelGrid<PointType> voxel;
+        voxel.setLeafSize(0.1f, 0.1f, 0.1f);
+        voxel.setInputCloud(global_map_gs);
+        voxel.filter(*global_map);
+        global_map->is_dense = false;
+        global_map->height = 1;
+        global_map->width = global_map->size();
+    } else {
+        global_map = lio_->GetGlobalMap(use_lio_pose);
+        if (!global_map || global_map->empty()) {
+            LOG(ERROR) << "Empty global map, skip saving.";
+            return;
+        }
+        if (dynamic_filter_opt_.enable) {
+            global_map = dyn_filter.Filter(global_map, all_kfs, lio_->GetLidarToIMU(), use_lio_pose,
+                                           dynamic_filter_opt_.save_removed_pcd ? &removed_dyn_cloud : nullptr);
+        }
     }
 
     TiledMap::Options tm_options;
@@ -256,6 +321,11 @@ void SlamSystem::SaveMap(const std::string& path) {
     tm.ConvertFromFullPCD(global_map, start_pose, save_path);
 
     pcl::io::savePCDFileBinaryCompressed(save_path + "/global.pcd", *global_map);
+    if (dynamic_filter_opt_.save_removed_pcd && removed_dyn_cloud && !removed_dyn_cloud->empty()) {
+        pcl::io::savePCDFileBinaryCompressed(save_path + "/global_dynamic_removed.pcd", *removed_dyn_cloud);
+        LOG(INFO) << "[DynamicPointFilter] Saved removed dynamic cloud (" << removed_dyn_cloud->size()
+                  << " pts) to " << save_path << "/global_dynamic_removed.pcd";
+    }
 
     // 导出 TUM 格式轨迹（timestamp x y z qx qy qz qw）便于精度评测
     {
@@ -337,9 +407,11 @@ void SlamSystem::SaveMap(const std::string& path) {
 #ifdef LIGHTNING_ENABLE_3DGS
     if (options_.with_3dgs_ && gs3d_) {
         if (gs3d_->IsOfflineNDTMode()) {
-            // 离线模式：使用建图与回环收敛后的 5cm 高分辨率全局点云 + 全部关键帧位姿构建 0.5m NDT 紧耦合 3DGS
-            auto global_map_gs = lio_->GetGlobalMap(!options_.with_loop_closing_, true, 0.05f);
-            gs3d_->BuildOfflineFromNDT(global_map_gs, lio_->GetAllKeyframes(), save_path + "/gs3d");
+            // 离线模式：复用已去动态的 5cm 高分辨率静态全局点云 + 全部关键帧位姿构建 0.5m NDT 紧耦合 3DGS
+            if (!global_map_gs || global_map_gs->empty()) {
+                global_map_gs = lio_->GetGlobalMap(use_lio_pose, true, 0.05f);
+            }
+            gs3d_->BuildOfflineFromNDT(global_map_gs, all_kfs, save_path + "/gs3d");
         } else {
             gs3d_->SaveMap(save_path + "/gs3d");
         }

@@ -19,6 +19,7 @@
 #include "common/image_frame.h"
 #include "common/imu.h"
 #include "common/keyframe.h"
+#include "core/maps/dynamic_point_filter.h"
 
 namespace lightning {
 
@@ -94,6 +95,7 @@ class SlamSystem {
     void SaveMap(const SaveMapService::Request::SharedPtr request, SaveMapService::Response::SharedPtr response);
 
     Options options_;
+    DynamicPointFilter::Options dynamic_filter_opt_;
     std::atomic_bool running_ = false;
 
     rclcpp::Service<SaveMapService>::SharedPtr savemap_service_ = nullptr;

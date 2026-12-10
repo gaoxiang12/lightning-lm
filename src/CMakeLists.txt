@@ -18,6 +18,7 @@ add_library(${PROJECT_NAME}.libs SHARED
 
         core/maps/tiled_map.cc
         core/maps/tiled_map_chunk.cc
+        core/maps/dynamic_point_filter.cc
 
         core/localization/localization_result.cc
         core/localization/lidar_loc/lidar_loc.cc
