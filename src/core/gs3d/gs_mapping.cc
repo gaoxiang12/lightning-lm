@@ -239,14 +239,55 @@ std::vector<SmoothTrajPoint> BuildSmoothedTrajectory(const std::vector<Eigen::Ve
     return out;
 }
 
+double EaseInOutCubic(double u) {
+    u = std::clamp(u, 0.0, 1.0);
+    return (u < 0.5) ? (4.0 * u * u * u) : (1.0 - std::pow(-2.0 * u + 2.0, 3.0) * 0.5);
+}
+
+void DrawFrostedPanel(cv::Mat& img, int x, int y, int w, int h,
+                      const cv::Scalar& tint_bgr = cv::Scalar(18, 12, 7), double tint_alpha = 0.68,
+                      const cv::Scalar& border_bgr = cv::Scalar(215, 185, 45), double border_alpha = 0.45,
+                      bool accent_left = false, int corner_len = 9) {
+    int x0 = std::max(0, x), y0 = std::max(0, y);
+    int x1 = std::min(img.cols, x + w), y1 = std::min(img.rows, y + h);
+    if (x1 - x0 < 8 || y1 - y0 < 8) return;
+    cv::Rect rect(x0, y0, x1 - x0, y1 - y0);
+    cv::Mat roi = img(rect);
+    cv::Mat blurred;
+    cv::GaussianBlur(roi, blurred, cv::Size(19, 19), 0.0);
+    cv::Mat tint(roi.size(), roi.type(), tint_bgr);
+    cv::addWeighted(tint, tint_alpha, blurred, 1.0 - tint_alpha, 0.0, roi);
+
+    cv::Mat ov = roi.clone();
+    cv::rectangle(ov, cv::Rect(0, 0, rect.width, rect.height), border_bgr, 1, cv::LINE_AA);
+    cv::addWeighted(ov, border_alpha, roi, 1.0 - border_alpha, 0.0, roi);
+
+    int cl = std::min({corner_len, rect.width / 3, rect.height / 3});
+    const cv::Scalar c_hi(255, 232, 70);
+    cv::line(img, {x0, y0}, {x0 + cl, y0}, c_hi, 1, cv::LINE_AA);
+    cv::line(img, {x0, y0}, {x0, y0 + cl}, c_hi, 1, cv::LINE_AA);
+    cv::line(img, {x1 - 1, y0}, {x1 - 1 - cl, y0}, c_hi, 1, cv::LINE_AA);
+    cv::line(img, {x1 - 1, y0}, {x1 - 1, y0 + cl}, c_hi, 1, cv::LINE_AA);
+    cv::line(img, {x0, y1 - 1}, {x0 + cl, y1 - 1}, c_hi, 1, cv::LINE_AA);
+    cv::line(img, {x0, y1 - 1}, {x0, y1 - 1 - cl}, c_hi, 1, cv::LINE_AA);
+    cv::line(img, {x1 - 1, y1 - 1}, {x1 - 1 - cl, y1 - 1}, c_hi, 1, cv::LINE_AA);
+    cv::line(img, {x1 - 1, y1 - 1}, {x1 - 1, y1 - 1 - cl}, c_hi, 1, cv::LINE_AA);
+    if (accent_left) {
+        cv::rectangle(img, cv::Rect(x0, y0 + 2, 3, std::max(1, rect.height - 4)), cv::Scalar(255, 228, 30), -1);
+    }
+}
+
 void Draw3DTrajectoryOverlay(cv::Mat& img, const std::vector<SmoothTrajPoint>& traj,
                              const Eigen::Matrix3d& R_wc, const Eigen::Vector3d& t_wc,
-                             double fx, double fy, double cx, double cy, double cur_dist) {
+                             double fx, double fy, double cx, double cy, double cur_dist,
+                             double t_sec = 0.0, bool tech_style = true) {
     const int n = static_cast<int>(traj.size());
     if (n < 2) return;
     const int H = img.rows, W = img.cols;
     const Eigen::Matrix3d R_cw = R_wc.transpose();
-    constexpr double z_near = 0.25;
+    constexpr double z_near = 0.28;
+    constexpr double z_fade_start = 18.0;
+    constexpr double z_max = 62.0;
     const double total_len = std::max(1e-3, traj.back().dist);
 
     std::vector<Eigen::Vector3d> p_cam(n);
@@ -259,10 +300,39 @@ void Draw3DTrajectoryOverlay(cv::Mat& img, const std::vector<SmoothTrajPoint>& t
                          static_cast<int>(std::lround(fy * p.y() / p.z() + cy)));
     };
 
+    if (!tech_style) {
+        for (int i = 0; i + 1 < n; ++i) {
+            Eigen::Vector3d p0 = p_cam[i], p1 = p_cam[i + 1];
+            if (p0.z() < z_near && p1.z() < z_near) continue;
+            if (p0.z() < z_near) {
+                double a = (z_near - p0.z()) / std::max(1e-6, p1.z() - p0.z());
+                p0 = p0 + a * (p1 - p0);
+            } else if (p1.z() < z_near) {
+                double a = (z_near - p1.z()) / std::max(1e-6, p0.z() - p1.z());
+                p1 = p1 + a * (p0 - p1);
+            }
+            cv::Point q0 = proj(p0), q1 = proj(p1);
+            if (std::max(q0.x, q1.x) < -W || std::min(q0.x, q1.x) > 2 * W ||
+                std::max(q0.y, q1.y) < -H || std::min(q0.y, q1.y) > 2 * H) continue;
+            double d_mid = 0.5 * (traj[i].dist + traj[i + 1].dist);
+            cv::Scalar col = (cur_dist >= 0.0 && d_mid <= cur_dist) ? cv::Scalar(195, 245, 70)
+                                                                    : cv::Scalar(248, 189, 56);
+            int thick = (cur_dist >= 0.0 && d_mid <= cur_dist) ? 3 : 2;
+            cv::line(img, q0, q1, cv::Scalar(12, 16, 22), thick + 2, cv::LINE_AA);
+            cv::line(img, q0, q1, col, thick, cv::LINE_AA);
+        }
+        return;
+    }
+
+    // Holographic neon ribbon with depth attenuation + multi-pass additive bloom
+    const int gw = std::max(2, W / 2), gh = std::max(2, H / 2);
+    cv::Mat glow_half = cv::Mat::zeros(gh, gw, CV_8UC3);
+    cv::Mat core_layer = cv::Mat::zeros(H, W, CV_8UC3);
+    cv::Mat core_mask = cv::Mat::zeros(H, W, CV_8UC1);
+
     for (int i = 0; i + 1 < n; ++i) {
-        Eigen::Vector3d p0 = p_cam[i];
-        Eigen::Vector3d p1 = p_cam[i + 1];
-        if (p0.z() < z_near && p1.z() < z_near) continue;
+        Eigen::Vector3d p0 = p_cam[i], p1 = p_cam[i + 1];
+        if ((p0.z() < z_near && p1.z() < z_near) || (p0.z() > z_max && p1.z() > z_max)) continue;
         if (p0.z() < z_near) {
             double a = (z_near - p0.z()) / std::max(1e-6, p1.z() - p0.z());
             p0 = p0 + a * (p1 - p0);
@@ -270,80 +340,132 @@ void Draw3DTrajectoryOverlay(cv::Mat& img, const std::vector<SmoothTrajPoint>& t
             double a = (z_near - p1.z()) / std::max(1e-6, p0.z() - p1.z());
             p1 = p1 + a * (p0 - p1);
         }
+        double z_mid = 0.5 * (p0.z() + p1.z());
+        if (z_mid > z_max) continue;
+        double fade = (z_mid <= z_fade_start) ? 1.0 : std::max(0.0, 1.0 - (z_mid - z_fade_start) / (z_max - z_fade_start));
+        if (fade < 0.06) continue;
+
         cv::Point q0 = proj(p0), q1 = proj(p1);
         if (std::max(q0.x, q1.x) < -W || std::min(q0.x, q1.x) > 2 * W ||
-            std::max(q0.y, q1.y) < -H || std::min(q0.y, q1.y) > 2 * H) {
-            continue;
-        }
+            std::max(q0.y, q1.y) < -H || std::min(q0.y, q1.y) > 2 * H) continue;
+
         double d_mid = 0.5 * (traj[i].dist + traj[i + 1].dist);
-        cv::Scalar col;
-        int thick = 2;
-        if (cur_dist >= 0.0 && d_mid <= cur_dist) {
-            col = cv::Scalar(195, 245, 70);
-            thick = 3;
+        cv::Scalar glow_col, core_col;
+        int thick_g = 3;
+        if (d_mid <= cur_dist) {
+            glow_col = cv::Scalar(240 * fade, 210 * fade, 20 * fade);
+            core_col = cv::Scalar(255 * fade, 248 * fade, 155 * fade);
+            thick_g = 4;
         } else {
-            double t = std::clamp(d_mid / total_len, 0.0, 1.0);
-            if (t < 0.5) {
-                double s = t * 2.0;
-                col = cv::Scalar(129 + s * (248 - 129), 185 + s * (189 - 185), 16 + s * (56 - 16));
-            } else {
-                double s = (t - 0.5) * 2.0;
-                col = cv::Scalar(248 + s * (11 - 248), 189 + s * (158 - 189), 56 + s * (245 - 56));
-            }
+            double ahead = std::clamp((d_mid - cur_dist) / std::max(40.0, total_len * 0.35), 0.0, 1.0);
+            double b = (255.0 - ahead * 10.0) * fade;
+            double g = (185.0 - ahead * 60.0) * fade;
+            double r = (35.0 + ahead * 125.0) * fade;
+            glow_col = cv::Scalar(b, g, r);
+            core_col = cv::Scalar(std::min(255.0, b * 1.15), std::min(255.0, g * 1.25),
+                                  std::min(255.0, r * 1.25 + 35.0 * fade));
         }
-        cv::line(img, q0, q1, cv::Scalar(12, 16, 22), thick + 2, cv::LINE_AA);
-        cv::line(img, q0, q1, col, thick, cv::LINE_AA);
+        cv::line(glow_half, {q0.x / 2, q0.y / 2}, {q1.x / 2, q1.y / 2}, glow_col, thick_g, cv::LINE_AA);
+        cv::line(core_layer, q0, q1, core_col, 2, cv::LINE_AA);
+        cv::line(core_mask, q0, q1, cv::Scalar(static_cast<int>(215 * fade)), 2, cv::LINE_AA);
     }
 
-    const int step = std::max(1, n / 120);
-    for (int i = 0; i < n; i += step) {
-        if (p_cam[i].z() > z_near) {
-            cv::Point q = proj(p_cam[i]);
+    // Travelling energy pulses along upcoming path
+    for (int k = 0; k < 4; ++k) {
+        double d_p = cur_dist + std::fmod(t_sec * 20.0 + k * 17.0, 68.0);
+        if (d_p >= total_len) continue;
+        auto it = std::lower_bound(traj.begin(), traj.end(), d_p,
+                                   [](const SmoothTrajPoint& p, double val) { return p.dist < val; });
+        int idx = std::clamp(static_cast<int>(it - traj.begin()), 0, n - 1);
+        const auto& p = p_cam[idx];
+        if (p.z() > z_near && p.z() < z_max) {
+            double fade = (p.z() <= z_fade_start) ? 1.0
+                                                  : std::max(0.0, 1.0 - (p.z() - z_fade_start) / (z_max - z_fade_start));
+            cv::Point q = proj(p);
             if (q.x >= 0 && q.x < W && q.y >= 0 && q.y < H) {
-                cv::circle(img, q, 3, cv::Scalar(255, 255, 255), -1, cv::LINE_AA);
+                int rad = std::max(2, static_cast<int>(std::lround(5.5 * fade)));
+                cv::circle(glow_half, {q.x / 2, q.y / 2}, rad, cv::Scalar(255, 240, 130), -1, cv::LINE_AA);
+                cv::circle(core_layer, q, rad / 2 + 1, cv::Scalar(255, 255, 235), -1, cv::LINE_AA);
+                cv::circle(core_mask, q, rad / 2 + 1, cv::Scalar(static_cast<int>(245 * fade)), -1, cv::LINE_AA);
             }
         }
     }
 
-    auto draw_pin = [&](int idx, const cv::Scalar& col, const char* lbl) {
-        if (p_cam[idx].z() > z_near) {
+    cv::Mat glow_blur, glow_up;
+    cv::GaussianBlur(glow_half, glow_blur, cv::Size(0, 0), 4.2);
+    cv::resize(glow_blur, glow_up, cv::Size(W, H), 0, 0, cv::INTER_LINEAR);
+    cv::addWeighted(img, 1.0, glow_up, 0.80, 0.0, img);
+
+    for (int y = 0; y < H; ++y) {
+        const uint8_t* m = core_mask.ptr<uint8_t>(y);
+        const cv::Vec3b* c = core_layer.ptr<cv::Vec3b>(y);
+        cv::Vec3b* dst = img.ptr<cv::Vec3b>(y);
+        for (int x = 0; x < W; ++x) {
+            if (m[x] == 0) continue;
+            float a = static_cast<float>(m[x]) / 255.0f;
+            float keep = 1.0f - a * 0.72f;
+            float add = a * 0.92f;
+            for (int ch = 0; ch < 3; ++ch) {
+                dst[x][ch] = static_cast<uint8_t>(std::min(255.0f, dst[x][ch] * keep + c[x][ch] * add));
+            }
+        }
+    }
+
+    // Floating holographic START / END beacons when within 45m
+    auto draw_beacon = [&](int idx, const cv::Scalar& col, const char* lbl) {
+        if (p_cam[idx].z() > 0.6 && p_cam[idx].z() < 45.0) {
             cv::Point q = proj(p_cam[idx]);
-            if (q.x >= 0 && q.x < W && q.y >= 0 && q.y < H) {
-                cv::circle(img, q, 6, cv::Scalar(15, 18, 24), -1, cv::LINE_AA);
-                cv::circle(img, q, 4, col, -1, cv::LINE_AA);
-                cv::putText(img, lbl, cv::Point(q.x + 8, q.y + 4), cv::FONT_HERSHEY_SIMPLEX, 0.42,
-                            cv::Scalar(10, 14, 20), 3, cv::LINE_AA);
-                cv::putText(img, lbl, cv::Point(q.x + 8, q.y + 4), cv::FONT_HERSHEY_SIMPLEX, 0.42, col, 1,
-                            cv::LINE_AA);
+            if (q.x >= 20 && q.x < W - 70 && q.y >= 45 && q.y < H - 12) {
+                int stem_top = std::max(12, q.y - 32);
+                cv::line(img, q, {q.x, stem_top}, col, 1, cv::LINE_AA);
+                cv::circle(img, q, 8, col, 1, cv::LINE_AA);
+                cv::circle(img, q, 3, cv::Scalar(255, 255, 255), -1, cv::LINE_AA);
+                cv::Rect pill(q.x + 6, stem_top - 10, std::min(52, W - q.x - 10), 18);
+                if (pill.width > 20) {
+                    cv::Mat sub = img(pill);
+                    cv::Mat dark(sub.size(), sub.type(), cv::Scalar(18, 12, 8));
+                    cv::addWeighted(dark, 0.72, sub, 0.28, 0.0, sub);
+                    cv::rectangle(img, pill, col, 1, cv::LINE_AA);
+                    cv::putText(img, lbl, {pill.x + 6, pill.y + 13}, cv::FONT_HERSHEY_SIMPLEX, 0.38, col, 1,
+                                cv::LINE_AA);
+                }
             }
         }
     };
-    draw_pin(0, cv::Scalar(129, 230, 60), "START");
-    draw_pin(n - 1, cv::Scalar(70, 90, 250), "END");
+    draw_beacon(0, cv::Scalar(140, 245, 75), "START");
+    draw_beacon(n - 1, cv::Scalar(105, 115, 255), "END");
 }
 
 void DrawBEVMinimapOverlay(cv::Mat& img, const std::vector<SmoothTrajPoint>& traj,
-                           const Eigen::Vector3d& cam_pos, double cam_yaw, double cur_dist) {
+                           const Eigen::Vector3d& cam_pos, double cam_yaw, double cur_dist,
+                           double t_sec = 0.0, bool tech_style = true) {
     const int n = static_cast<int>(traj.size());
     if (n < 2) return;
-    const int box_sz = std::clamp(std::min(img.cols, img.rows) / 4, 140, 220);
-    const int margin = 14;
+    const int box_sz = tech_style ? std::clamp(std::min(img.cols, img.rows) / 3 - 20, 168, 214)
+                                  : std::clamp(std::min(img.cols, img.rows) / 4, 140, 220);
+    const int margin = tech_style ? 22 : 14;
     if (img.cols < box_sz + 2 * margin || img.rows < box_sz + 2 * margin) return;
 
     const int x0 = img.cols - box_sz - margin;
     const int y0 = img.rows - box_sz - margin;
     cv::Rect roi_rect(x0, y0, box_sz, box_sz);
-    cv::Mat roi = img(roi_rect);
-    cv::Mat bg(box_sz, box_sz, CV_8UC3, cv::Scalar(16, 12, 8));
-    cv::addWeighted(bg, 0.80, roi, 0.20, 0.0, roi);
-    cv::rectangle(img, roi_rect, cv::Scalar(70, 60, 50), 1, cv::LINE_AA);
 
-    // Subtle 4x4 grid
-    for (int g = 1; g < 4; ++g) {
-        int gx = x0 + box_sz * g / 4;
-        int gy = y0 + box_sz * g / 4;
-        cv::line(img, cv::Point(gx, y0 + 1), cv::Point(gx, y0 + box_sz - 2), cv::Scalar(34, 30, 26), 1);
-        cv::line(img, cv::Point(x0 + 1, gy), cv::Point(x0 + box_sz - 2, gy), cv::Scalar(34, 30, 26), 1);
+    if (tech_style) {
+        DrawFrostedPanel(img, x0, y0, box_sz, box_sz, cv::Scalar(18, 12, 7), 0.72,
+                         cv::Scalar(215, 185, 45), 0.52, false, 11);
+        cv::Mat grid_ov = img(roi_rect).clone();
+        int crx = box_sz / 2, cry = box_sz / 2 + 5;
+        for (int rad : {box_sz / 6, box_sz / 3, static_cast<int>(box_sz * 0.45)}) {
+            cv::circle(grid_ov, {crx, cry}, rad, cv::Scalar(95, 78, 30), 1, cv::LINE_AA);
+        }
+        cv::line(grid_ov, {crx, 22}, {crx, box_sz - 6}, cv::Scalar(75, 62, 26), 1);
+        cv::line(grid_ov, {6, cry}, {box_sz - 6, cry}, cv::Scalar(75, 62, 26), 1);
+        cv::addWeighted(grid_ov, 0.35, img(roi_rect), 0.65, 0.0, img(roi_rect));
+    } else {
+        cv::Mat roi = img(roi_rect);
+        cv::Mat bg(box_sz, box_sz, CV_8UC3, cv::Scalar(16, 12, 8));
+        cv::addWeighted(bg, 0.80, roi, 0.20, 0.0, roi);
+        cv::rectangle(img, roi_rect, cv::Scalar(70, 60, 50), 1, cv::LINE_AA);
     }
 
     double min_x = 1e18, max_x = -1e18, min_y = 1e18, max_y = -1e18;
@@ -353,39 +475,65 @@ void DrawBEVMinimapOverlay(cv::Mat& img, const std::vector<SmoothTrajPoint>& tra
         min_y = std::min(min_y, p.pos.y());
         max_y = std::max(max_y, p.pos.y());
     }
-    const double pad = 18.0;
+    const double pad = tech_style ? 24.0 : 18.0;
     const double span_x = std::max(1e-2, max_x - min_x);
     const double span_y = std::max(1e-2, max_y - min_y);
-    const double scale = std::min((box_sz - 2.0 * pad) / span_x, (box_sz - 2.0 * pad) / span_y);
+    const double scale = std::min((box_sz - 2.0 * pad) / span_x, (box_sz - 2.0 * pad - 12.0) / span_y);
     const double ox = x0 + (box_sz - span_x * scale) * 0.5 - min_x * scale;
-    const double oy = y0 + (box_sz - span_y * scale) * 0.5 + max_y * scale;
+    const double oy = y0 + 10.0 + (box_sz - 10.0 - span_y * scale) * 0.5 + max_y * scale;
 
     auto to_px = [&](double wx, double wy) -> cv::Point {
         return cv::Point(static_cast<int>(std::lround(ox + wx * scale)),
                          static_cast<int>(std::lround(oy - wy * scale)));
     };
 
-    std::vector<cv::Point> poly_all;
+    std::vector<cv::Point> poly_all, poly_done, loc_all, loc_done;
     poly_all.reserve(n);
-    std::vector<cv::Point> poly_done;
+    loc_all.reserve(n);
     for (int i = 0; i < n; ++i) {
         cv::Point pt = to_px(traj[i].pos.x(), traj[i].pos.y());
         poly_all.push_back(pt);
-        if (traj[i].dist <= cur_dist) poly_done.push_back(pt);
-    }
-    cv::polylines(img, poly_all, false, cv::Scalar(248, 189, 56), 2, cv::LINE_AA);
-    if (poly_done.size() >= 2) {
-        cv::polylines(img, poly_done, false, cv::Scalar(195, 245, 70), 3, cv::LINE_AA);
+        loc_all.emplace_back(pt.x - x0, pt.y - y0);
+        if (traj[i].dist <= cur_dist) {
+            poly_done.push_back(pt);
+            loc_done.emplace_back(pt.x - x0, pt.y - y0);
+        }
     }
 
-    // Start (green) & End (red)
-    cv::circle(img, poly_all.front(), 4, cv::Scalar(94, 197, 34), -1, cv::LINE_AA);
-    cv::circle(img, poly_all.back(), 4, cv::Scalar(68, 68, 239), -1, cv::LINE_AA);
+    if (tech_style) {
+        cv::Mat glow = cv::Mat::zeros(box_sz, box_sz, CV_8UC3);
+        cv::polylines(glow, loc_all, false, cv::Scalar(220, 145, 35), 3, cv::LINE_AA);
+        if (loc_done.size() >= 2) {
+            cv::polylines(glow, loc_done, false, cv::Scalar(255, 228, 30), 4, cv::LINE_AA);
+        }
+        cv::GaussianBlur(glow, glow, cv::Size(0, 0), 3.0);
+        cv::addWeighted(img(roi_rect), 1.0, glow, 0.70, 0.0, img(roi_rect));
+        cv::polylines(img, poly_all, false, cv::Scalar(230, 165, 55), 1, cv::LINE_AA);
+        if (poly_done.size() >= 2) {
+            cv::polylines(img, poly_done, false, cv::Scalar(255, 245, 110), 2, cv::LINE_AA);
+        }
+    } else {
+        cv::polylines(img, poly_all, false, cv::Scalar(248, 189, 56), 2, cv::LINE_AA);
+        if (poly_done.size() >= 2) {
+            cv::polylines(img, poly_done, false, cv::Scalar(195, 245, 70), 3, cv::LINE_AA);
+        }
+    }
 
-    // Camera frustum cone + dot (yellow)
+    cv::circle(img, poly_all.front(), 4, cv::Scalar(130, 235, 65), -1, cv::LINE_AA);
+    cv::circle(img, poly_all.back(), 4, cv::Scalar(105, 115, 255), -1, cv::LINE_AA);
+
     cv::Point cp = to_px(cam_pos.x(), cam_pos.y());
-    const double cone_len = 18.0;
-    const double half_fov = 0.48;
+    if (tech_style) {
+        double ping_phase = std::fmod(t_sec * 0.85, 1.0);
+        int ping_r = static_cast<int>(std::lround(5.0 + ping_phase * 22.0));
+        double ping_a = (1.0 - ping_phase) * 0.65;
+        cv::Mat ping_ov = img(roi_rect).clone();
+        cv::circle(ping_ov, {cp.x - x0, cp.y - y0}, ping_r, cv::Scalar(255, 235, 70), 1, cv::LINE_AA);
+        cv::addWeighted(ping_ov, ping_a, img(roi_rect), 1.0 - ping_a, 0.0, img(roi_rect));
+    }
+
+    const double cone_len = tech_style ? 22.0 : 18.0;
+    const double half_fov = 0.50;
     cv::Point c1(static_cast<int>(std::lround(cp.x + cone_len * std::cos(-(cam_yaw - half_fov)))),
                  static_cast<int>(std::lround(cp.y + cone_len * std::sin(-(cam_yaw - half_fov)))));
     cv::Point c2(static_cast<int>(std::lround(cp.x + cone_len * std::cos(-(cam_yaw + half_fov)))),
@@ -393,14 +541,92 @@ void DrawBEVMinimapOverlay(cv::Mat& img, const std::vector<SmoothTrajPoint>& tra
     cv::Mat cone_layer = img(roi_rect).clone();
     std::vector<cv::Point> tri = {cv::Point(cp.x - x0, cp.y - y0), cv::Point(c1.x - x0, c1.y - y0),
                                   cv::Point(c2.x - x0, c2.y - y0)};
-    cv::fillConvexPoly(cone_layer, tri, cv::Scalar(21, 204, 250), cv::LINE_AA);
-    cv::addWeighted(cone_layer, 0.35, img(roi_rect), 0.65, 0.0, img(roi_rect));
+    cv::fillConvexPoly(cone_layer, tri, cv::Scalar(255, 230, 55), cv::LINE_AA);
+    cv::addWeighted(cone_layer, 0.34, img(roi_rect), 0.66, 0.0, img(roi_rect));
 
-    cv::circle(img, cp, 5, cv::Scalar(16, 12, 8), -1, cv::LINE_AA);
-    cv::circle(img, cp, 4, cv::Scalar(21, 204, 250), -1, cv::LINE_AA);
+    cv::circle(img, cp, 5, cv::Scalar(14, 10, 6), -1, cv::LINE_AA);
+    cv::circle(img, cp, 3, cv::Scalar(255, 250, 175), -1, cv::LINE_AA);
 
-    cv::putText(img, "BEV Trajectory", cv::Point(x0 + 7, y0 + 14), cv::FONT_HERSHEY_SIMPLEX, 0.38,
-                cv::Scalar(180, 190, 200), 1, cv::LINE_AA);
+    cv::putText(img, tech_style ? "BEV RADAR" : "BEV Trajectory", cv::Point(x0 + 9, y0 + 16),
+                cv::FONT_HERSHEY_SIMPLEX, 0.40, tech_style ? cv::Scalar(255, 238, 105) : cv::Scalar(180, 190, 200), 1,
+                cv::LINE_AA);
+}
+
+void ApplyCyberDepthScanSweep(cv::Mat& bgr, const torch::Tensor& r_dep, double scan_frac, float max_depth = 35.0f) {
+    const int H = bgr.rows, W = bgr.cols;
+    const int sx = std::clamp(static_cast<int>(std::lround(scan_frac * W)), 2, W - 3);
+    auto d_cpu = r_dep.squeeze(0).to(torch::kCPU).contiguous();
+    cv::Mat d_f32(H, W, CV_32FC1, d_cpu.data_ptr<float>());
+    cv::Mat d_norm(H, W, CV_8UC1);
+    const float inv_d = 1.0f / std::max(1.0f, max_depth);
+    for (int y = 0; y < H; ++y) {
+        const float* src = d_f32.ptr<float>(y);
+        uint8_t* dst = d_norm.ptr<uint8_t>(y);
+        for (int x = 0; x < sx; ++x) {
+            float v = src[x];
+            if (v <= 0.01f || !std::isfinite(v)) {
+                dst[x] = 0;
+            } else {
+                float near_v = std::pow(1.0f - std::clamp(v * inv_d, 0.0f, 1.0f), 1.35f);
+                dst[x] = static_cast<uint8_t>(std::clamp(near_v * 254.0f + 1.0f, 1.0f, 255.0f));
+            }
+        }
+        for (int x = sx; x < W; ++x) dst[x] = 0;
+    }
+    cv::Mat gx, gy, agx, agy, grad;
+    cv::Sobel(d_norm(cv::Rect(0, 0, sx, H)), gx, CV_16S, 1, 0, 3);
+    cv::Sobel(d_norm(cv::Rect(0, 0, sx, H)), gy, CV_16S, 0, 1, 3);
+    cv::convertScaleAbs(gx, agx, 0.5);
+    cv::convertScaleAbs(gy, agy, 0.5);
+    cv::addWeighted(agx, 0.5, agy, 0.5, 0.0, grad);
+
+    for (int y = 0; y < H; ++y) {
+        const uint8_t* m = d_norm.ptr<uint8_t>(y);
+        const uint8_t* gr = grad.ptr<uint8_t>(y);
+        cv::Vec3b* dst = bgr.ptr<cv::Vec3b>(y);
+        const float sm = ((y & 3) == 0) ? 0.90f : 1.0f;
+        for (int x = 0; x < sx; ++x) {
+            float b = 18.0f, g = 12.0f, r = 8.0f;
+            if (m[x] > 0) {
+                float t = static_cast<float>(m[x]) / 255.0f;
+                if (t < 0.45f) {
+                    float s = t / 0.45f;
+                    b = 36.0f + s * 129.0f; g = 16.0f + s * 72.0f; r = 10.0f + s * 8.0f;
+                } else if (t < 0.82f) {
+                    float s = (t - 0.45f) / 0.37f;
+                    b = 165.0f + s * 83.0f; g = 88.0f + s * 134.0f; r = 18.0f + s * 24.0f;
+                } else {
+                    float s = (t - 0.82f) / 0.18f;
+                    b = 248.0f + s * 7.0f; g = 222.0f + s * 30.0f; r = 42.0f + s * 173.0f;
+                }
+                float e = std::clamp((static_cast<float>(gr[x]) - 10.0f) / 42.0f, 0.0f, 1.0f);
+                b = std::min(255.0f, b * sm + e * 145.0f);
+                g = std::min(255.0f, g * sm + e * 155.0f);
+                r = std::min(255.0f, r * sm + e * 110.0f);
+            }
+            dst[x][0] = static_cast<uint8_t>(std::min(255.0f, b * 0.88f + dst[x][0] * 0.12f));
+            dst[x][1] = static_cast<uint8_t>(std::min(255.0f, g * 0.88f + dst[x][1] * 0.12f));
+            dst[x][2] = static_cast<uint8_t>(std::min(255.0f, r * 0.88f + dst[x][2] * 0.12f));
+        }
+    }
+
+    // Glowing vertical laser scan beam + precision ticks
+    const int bx0 = std::max(0, sx - 38), bx1 = std::min(W - 1, sx + 38);
+    for (int y = 0; y < H; ++y) {
+        cv::Vec3b* dst = bgr.ptr<cv::Vec3b>(y);
+        for (int x = bx0; x <= bx1; ++x) {
+            float f = std::exp(-std::abs(x - sx) / 8.5f) * 0.78f;
+            dst[x][0] = static_cast<uint8_t>(std::min(255.0f, dst[x][0] + f * 255.0f));
+            dst[x][1] = static_cast<uint8_t>(std::min(255.0f, dst[x][1] + f * 232.0f));
+            dst[x][2] = static_cast<uint8_t>(std::min(255.0f, dst[x][2] + f * 45.0f));
+        }
+    }
+    cv::line(bgr, {sx, 0}, {sx, H - 1}, cv::Scalar(255, 252, 220), 2, cv::LINE_AA);
+    for (int ty = 48; ty < H - 48; ty += 36) {
+        int tick = (ty % 108 == 0) ? 9 : 4;
+        cv::line(bgr, {std::max(0, sx - tick), ty}, {std::min(W - 1, sx + tick), ty}, cv::Scalar(255, 240, 120), 1,
+                 cv::LINE_AA);
+    }
 }
 
 }  // namespace
@@ -1415,8 +1641,8 @@ struct GSMapping::Impl {
         }
         std::ostringstream cmd;
         cmd << "ffmpeg -y -loglevel error -f rawvideo -vcodec rawvideo -pix_fmt bgr24 -s " << W << "x" << H
-            << " -r " << fps << " -i - -c:v libx264 -pix_fmt yuv420p -preset fast -crf 20 -movflags +faststart '"
-            << escaped_path << "'";
+            << " -r " << fps << " -i - -c:v libx264 -pix_fmt yuv420p -preset fast -crf "
+            << (params_.tour_video_tech_style ? 18 : 20) << " -movflags +faststart '" << escaped_path << "'";
         FILE* ff_pipe = popen(cmd.str().c_str(), "w");
         cv::VideoWriter cv_writer;
         bool use_ffmpeg = (ff_pipe != nullptr);
@@ -1488,12 +1714,35 @@ struct GSMapping::Impl {
         };
 
         const double pitch_bias = has_cam_fwds ? 0.0 : -0.04;
+
+        // Precompute subtle filmic S-curve LUT & soft vignette for tech showcase mode
+        cv::Mat film_lut(1, 256, CV_8UC3);
+        for (int i = 0; i < 256; ++i) {
+            double x = i / 255.0;
+            double b_val = std::clamp(x - 0.042 * std::sin(2.0 * M_PI * x), 0.0, 1.0);
+            film_lut.at<cv::Vec3b>(0, i) = cv::Vec3b(
+                static_cast<uint8_t>(std::clamp((b_val + 0.014 * (1.0 - b_val) * b_val) * 255.0, 0.0, 255.0)),
+                static_cast<uint8_t>(std::clamp((b_val + 0.004 * (1.0 - b_val) * b_val) * 255.0, 0.0, 255.0)),
+                static_cast<uint8_t>(std::clamp((b_val - 0.006 * (1.0 - b_val) * b_val) * 255.0, 0.0, 255.0)));
+        }
+        cv::Mat vig_mask(H, W, CV_32FC1);
+        for (int y = 0; y < H; ++y) {
+            float ny = (2.0f * y) / std::max(1, H - 1) - 1.0f;
+            float* row = vig_mask.ptr<float>(y);
+            for (int x = 0; x < W; ++x) {
+                float nx = (2.0f * x) / std::max(1, W - 1) - 1.0f;
+                float r2 = nx * nx * 0.85f + ny * ny;
+                row[x] = std::clamp(1.0f - 0.16f * std::max(0.0f, r2 - 0.35f), 0.80f, 1.0f);
+            }
+        }
+        const int64_t num_gs = gaussians_->xyz_.defined() ? gaussians_->xyz_.size(0) : 0;
         Eigen::Vector3d cur_pos = traj.front().pos + Eigen::Vector3d(0.0, 0.0, params_.tour_video_height_offset);
         double cur_yaw = traj.front().yaw;
         double cur_pitch = std::clamp(traj.front().pitch + pitch_bias, -1.2, 1.2);
 
         for (int f = 0; f < num_frames; ++f) {
-            double d = std::min(total_len, static_cast<double>(f) * speed * dt);
+            const double t_sec = static_cast<double>(f) * dt;
+            double d = std::min(total_len, t_sec * speed);
             auto target = sample_traj(d);
             Eigen::Vector3d target_pos = target.pos + Eigen::Vector3d(0.0, 0.0, params_.tour_video_height_offset);
             double target_yaw = target.yaw;
@@ -1523,6 +1772,7 @@ struct GSMapping::Impl {
                 auto sky_rgb = (1.0f - t_el) * sky_horizon_rgb + t_el * sky_zenith_rgb;
                 r_img = (r_img + (r_T * sky_w).unsqueeze(0) * sky_rgb).clamp(0.0f, 1.0f);
             }
+            auto r_dep = std::get<1>(render_pkg);
 
             torch::Tensor rgb_u8 =
                 r_img.to(torch::kCPU).permute({1, 2, 0}).contiguous().mul(255).clamp(0, 255).to(torch::kU8);
@@ -1530,26 +1780,113 @@ struct GSMapping::Impl {
             cv::Mat bgr_frame;
             cv::cvtColor(rgb_mat, bgr_frame, cv::COLOR_RGB2BGR);
 
-            if (params_.tour_video_overlay_traj) {
-                Draw3DTrajectoryOverlay(bgr_frame, overlay_traj, R_wc, cur_pos, fx, fy, cx, cy, d);
-            }
-            if (params_.tour_video_minimap) {
-                DrawBEVMinimapOverlay(bgr_frame, traj, cur_pos, cur_yaw, d);
+            bool scan_active = false;
+            if (params_.tour_video_tech_style) {
+                cv::LUT(bgr_frame, film_lut, bgr_frame);
+                for (int y = 0; y < H; ++y) {
+                    const float* vrow = vig_mask.ptr<float>(y);
+                    cv::Vec3b* dst = bgr_frame.ptr<cv::Vec3b>(y);
+                    for (int x = 0; x < W; ++x) {
+                        float v = vrow[x];
+                        dst[x][0] = static_cast<uint8_t>(dst[x][0] * v);
+                        dst[x][1] = static_cast<uint8_t>(dst[x][1] * v);
+                        dst[x][2] = static_cast<uint8_t>(dst[x][2] * v);
+                    }
+                }
+                if (params_.tour_video_scan_sweep && duration_sec >= 12.0) {
+                    double t_start = duration_sec * 0.22;
+                    double t_dur = std::min(4.8, duration_sec * 0.12);
+                    if (t_sec >= t_start && t_sec <= t_start + t_dur) {
+                        double u = (t_sec - t_start) / std::max(1e-3, t_dur);
+                        double sfrac = (u < 0.38) ? (0.72 * EaseInOutCubic(u / 0.38))
+                                                  : ((u < 0.62) ? 0.72 : (0.72 * (1.0 - EaseInOutCubic((u - 0.62) / 0.38))));
+                        if (sfrac > 0.005) {
+                            scan_active = true;
+                            ApplyCyberDepthScanSweep(bgr_frame, r_dep, sfrac, 35.0f);
+                        }
+                    }
+                }
             }
 
-            // Compact semi-transparent top-left HUD
-            {
+            if (params_.tour_video_overlay_traj) {
+                Draw3DTrajectoryOverlay(bgr_frame, overlay_traj, R_wc, cur_pos, fx, fy, cx, cy, d, t_sec,
+                                        params_.tour_video_tech_style);
+            }
+            if (params_.tour_video_minimap) {
+                DrawBEVMinimapOverlay(bgr_frame, traj, cur_pos, cur_yaw, d, t_sec, params_.tour_video_tech_style);
+            }
+
+            if (params_.tour_video_tech_style && W >= 640 && H >= 360) {
+                // 4-corner framing brackets
+                cv::Mat ov = bgr_frame.clone();
+                const cv::Scalar bc(235, 215, 110);
+                int m = 12, bl = 22;
+                cv::line(ov, {m, m}, {m + bl, m}, bc, 1, cv::LINE_AA);
+                cv::line(ov, {m, m}, {m, m + bl}, bc, 1, cv::LINE_AA);
+                cv::line(ov, {W - 1 - m, m}, {W - 1 - m - bl, m}, bc, 1, cv::LINE_AA);
+                cv::line(ov, {W - 1 - m, m}, {W - 1 - m, m + bl}, bc, 1, cv::LINE_AA);
+                cv::line(ov, {m, H - 1 - m}, {m + bl, H - 1 - m}, bc, 1, cv::LINE_AA);
+                cv::line(ov, {m, H - 1 - m}, {m, H - 1 - m - bl}, bc, 1, cv::LINE_AA);
+                cv::line(ov, {W - 1 - m, H - 1 - m}, {W - 1 - m - bl, H - 1 - m}, bc, 1, cv::LINE_AA);
+                cv::line(ov, {W - 1 - m, H - 1 - m}, {W - 1 - m, H - 1 - m - bl}, bc, 1, cv::LINE_AA);
+                cv::addWeighted(ov, 0.38, bgr_frame, 0.62, 0.0, bgr_frame);
+
+                // Top-left frosted telemetry card
+                DrawFrostedPanel(bgr_frame, 24, 22, 368, 74, cv::Scalar(18, 12, 7), 0.68,
+                                 cv::Scalar(215, 185, 45), 0.45, true, 9);
+                double pulse = 0.55 + 0.45 * std::sin(t_sec * 4.5);
+                cv::circle(bgr_frame, {40, 39}, 4, cv::Scalar(255 * pulse, 235 * pulse, 45 * pulse), -1, cv::LINE_AA);
+                cv::putText(bgr_frame, "LIGHTNING-LM // 3DGS FLYTHROUGH", {52, 43}, cv::FONT_HERSHEY_SIMPLEX, 0.45,
+                            cv::Scalar(255, 238, 105), 1, cv::LINE_AA);
+                std::ostringstream s1, s2;
+                s1 << std::fixed << std::setprecision(2) << (num_gs / 1e6) << "M GAUSSIANS  |  "
+                   << std::setprecision(1) << speed << " m/s";
+                s2 << "DIST " << std::fixed << std::setprecision(1) << d << "/" << total_len << "m  ALT "
+                   << std::showpos << cur_pos.z() << "m";
+                cv::putText(bgr_frame, s1.str(), {38, 64}, cv::FONT_HERSHEY_SIMPLEX, 0.40, cv::Scalar(225, 232, 240),
+                            1, cv::LINE_AA);
+                cv::putText(bgr_frame, s2.str(), {38, 84}, cv::FONT_HERSHEY_SIMPLEX, 0.42, cv::Scalar(248, 246, 238),
+                            1, cv::LINE_AA);
+
+                // Top-right status pill
+                DrawFrostedPanel(bgr_frame, W - 216, 22, 192, 32,
+                                 scan_active ? cv::Scalar(28, 22, 8) : cv::Scalar(18, 12, 7), 0.70,
+                                 scan_active ? cv::Scalar(255, 235, 65) : cv::Scalar(195, 175, 55), 0.60, false, 7);
+                cv::circle(bgr_frame, {W - 200, 38}, 4,
+                           scan_active ? cv::Scalar(255, 240, 60) : cv::Scalar(155, 245, 75), -1, cv::LINE_AA);
+                cv::putText(bgr_frame, scan_active ? "NEURAL DEPTH SCAN" : "3DGS PHOTOREAL", {W - 188, 42},
+                            cv::FONT_HERSHEY_SIMPLEX, 0.42,
+                            scan_active ? cv::Scalar(255, 245, 105) : cv::Scalar(235, 240, 245), 1, cv::LINE_AA);
+
+                // Bottom-left glowing timeline scrubber
+                int bly = H - 60;
+                DrawFrostedPanel(bgr_frame, 24, bly, 368, 38, cv::Scalar(18, 12, 7), 0.68,
+                                 cv::Scalar(215, 185, 45), 0.42, false, 8);
+                double prog = std::clamp(d / std::max(1e-3, total_len), 0.0, 1.0);
+                cv::line(bgr_frame, {38, bly + 26}, {378, bly + 26}, cv::Scalar(62, 54, 42), 3, cv::LINE_AA);
+                int bcur = static_cast<int>(std::lround(38.0 + 340.0 * prog));
+                if (bcur > 38) cv::line(bgr_frame, {38, bly + 26}, {bcur, bly + 26}, cv::Scalar(255, 225, 35), 3, cv::LINE_AA);
+                cv::circle(bgr_frame, {bcur, bly + 26}, 4, cv::Scalar(255, 250, 200), -1, cv::LINE_AA);
+                std::ostringstream ts;
+                ts << "PROGRESS " << static_cast<int>(std::lround(prog * 100.0)) << "%";
+                cv::putText(bgr_frame, ts.str(), {38, bly + 16}, cv::FONT_HERSHEY_SIMPLEX, 0.40,
+                            cv::Scalar(240, 242, 245), 1, cv::LINE_AA);
+
+                // Smooth fade-in / fade-out
+                double fade = 1.0;
+                if (t_sec < 0.9) fade = std::min(fade, EaseInOutCubic(t_sec / 0.9));
+                if (duration_sec - t_sec < 1.1) fade = std::min(fade, EaseInOutCubic(std::max(0.0, duration_sec - t_sec) / 1.1));
+                if (fade < 0.999) bgr_frame.convertTo(bgr_frame, -1, fade, 0.0);
+            } else if (W > 340 && H > 50) {
                 cv::Rect hud_rect(12, 12, 310, 28);
-                if (W > 340 && H > 50) {
-                    cv::Mat roi = bgr_frame(hud_rect);
-                    cv::Mat ov(roi.size(), roi.type(), cv::Scalar(18, 14, 10));
-                    cv::addWeighted(ov, 0.72, roi, 0.28, 0.0, roi);
-                    std::ostringstream oss;
-                    oss << "3DGS Tour | " << std::fixed << std::setprecision(1) << d << " / " << total_len
-                        << " m (" << static_cast<int>(100.0 * d / std::max(1e-3, total_len)) << "%)";
-                    cv::putText(bgr_frame, oss.str(), cv::Point(20, 31), cv::FONT_HERSHEY_SIMPLEX, 0.50,
-                                cv::Scalar(240, 244, 248), 1, cv::LINE_AA);
-                }
+                cv::Mat roi = bgr_frame(hud_rect);
+                cv::Mat ov(roi.size(), roi.type(), cv::Scalar(18, 14, 10));
+                cv::addWeighted(ov, 0.72, roi, 0.28, 0.0, roi);
+                std::ostringstream oss;
+                oss << "3DGS Tour | " << std::fixed << std::setprecision(1) << d << " / " << total_len
+                    << " m (" << static_cast<int>(100.0 * d / std::max(1e-3, total_len)) << "%)";
+                cv::putText(bgr_frame, oss.str(), cv::Point(20, 31), cv::FONT_HERSHEY_SIMPLEX, 0.50,
+                            cv::Scalar(240, 244, 248), 1, cv::LINE_AA);
             }
 
             if (use_ffmpeg) {
