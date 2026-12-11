@@ -6,6 +6,7 @@
 #define LIGHTNING_GS3D_LIDAR_CAM_SYNC_H
 
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -75,6 +76,11 @@ class LidarCamSync {
 
     /// 尝试取出所有已完成时间覆盖与位姿插值的同步 GSFrame
     void PopSyncedFrames(std::vector<GSFrame::Ptr>& out_frames);
+
+    /// 使用外部高精度位姿插值器直接打包 GSFrame（离线复用外部轨迹与全局地图模式）
+    bool MakeExternalFrame(const ImageFrame::Ptr& img,
+                           const std::function<bool(double, SE3&)>& pose_interp_fn,
+                           GSFrame::Ptr& out_frame);
 
    private:
     struct TimedScan {

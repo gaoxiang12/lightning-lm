@@ -28,8 +28,28 @@ Features of Lightning-LM:
 12. [done] High-frequency output based on extrapolator and smoother, adjustable smoothing factor
 13. [done] High-performance computing: All the above features can run using less than one CPU core on the pure CPU
     side (online localization 0.8 cores, mapping 1.2 cores, 32-line LiDAR, without UI).
+14. [done] **Tightly-Coupled 3D Gaussian Splatting (3DGS) Reconstruction**: Offline 0.5 m NDT-Anchored 3DGS, native
+    C++/CUDA differentiable hybrid planar texture atlas (`PlanarAtlas` with 4-level anisotropic mip), RaDe-GS / Hybrid
+    Median Depth, offline multi-KF ray-free-space dynamic point cloud filtering, PromptDA-Large depth completion,
+    optional SAM3 outdoor sky/dynamic masking, 7-DoF LiDAR-Camera spatio-temporal self-calibration, 3D bilateral grid
+    exposure compensation, external high-precision trajectory/map import, automatic 720p flythrough video export, and an
+    interactive Web 3D viewer.
 
 ## Updates
+
+### 2026.12.11
+
+- **Added full 3DGS reconstruction & hybrid planar rendering pipeline** (`ENABLE_3DGS=ON`):
+  - Integrated offline 0.5 m NDT-Anchored 3DGS, `PlanarAtlas` differentiable texture atlas (Early-Z occlusion cutoff,
+    soft-alpha wall handover, 4-level anisotropic mip), RaDe-GS ray-ellipsoid & Hybrid Median Depth, AbsGS densification,
+    Mip-Splatting, Depth Distortion, and LiDAR Free-Space carving.
+  - Added offline multi-keyframe ray-free-space dynamic point cloud filter (`DynamicPointFilter`) and optional SAM3
+    sky/pedestrian/cyclist semantic masking.
+  - Added KB4 fisheye undistortion, anti-aliased `cv::INTER_AREA` downsampling, external high-precision TUM pose + global
+    map PCD import (`--external_pose_file` / `--external_map_pcd`), and 100 Hz Lie-group pose fusion utility
+    (`scripts/fuse_l2_imu_poses.py`).
+  - Added automatic 720p showcase flythrough video export (`tour.mp4`) and interactive Web 3DGS viewer
+    (`scripts/gs3d_remote_viewer.py`).
 
 ### 2026.4.2
 
@@ -108,6 +128,19 @@ Features of Lightning-LM:
 
   ![](./doc/demo_github.png)
 
+- **3DGS Tightly-Coupled Reconstruction Demos**
+  - Quadruped robot 625 m outdoor residential community (`1280×1024` + 100 Hz fused poses + ground `PlanarAtlas`, 2.47M Gaussians):
+
+    ![](./doc/demo_3dgs_a_plus.gif)
+
+    Full flythrough video: [doc/demo_3dgs_a_plus.mp4](./doc/demo_3dgs_a_plus.mp4)
+
+  - FAST-LIVO2 `Retail_Street` (Hybrid `PlanarAtlas` + 3DGS, 1.25M Gaussians, 0.139 m depth MAE):
+
+    ![](./doc/demo_3dgs_retail_street.gif)
+
+    Full flythrough video: [doc/demo_3dgs_retail_street.mp4](./doc/demo_3dgs_retail_street.mp4)
+
 ## Build
 
 ### Environment
@@ -145,6 +178,110 @@ For example, calling the offline mapping program on the NCLT dataset:
 ```ros2 run lightning run_slam_offline --input_bag ~/data/NCLT/20130110/20130110.db3 --config ./config/default_nclt.yaml```
 
 If you want to call the online version, just change the offline part to online.
+
+---
+
+## 3DGS Reconstruction: Build & Usage
+
+### 1. Additional Dependencies (when `ENABLE_3DGS=ON`)
+
+- **NVIDIA GPU + CUDA Toolkit** (CUDA 12.x / 13.x recommended)
+- **LibTorch (C++ PyTorch with CUDA)**
+- **TensorRT 10.x** (for PromptDA-Large / SPNet depth completion)
+- **Pretrained checkpoints** placed under `ckpt/`:
+  - `ckpt/promptda_vitl_518_644.engine` (export ONNX via `ckpt/export_promptda_onnx.py` and convert to TensorRT engine)
+  - Optional: `ckpt/spnet_512_640.engine` (if using legacy online SPNet depth completion)
+  - Optional: **SAM3 Python environment & weights** (for outdoor `gs3d.use_sam3_masks: true` sky & dynamic object masking)
+
+### 2. Building with 3DGS
+
+Use the one-command build script [scripts/build_ros2_gs3d.sh](./scripts/build_ros2_gs3d.sh):
+
+```bash
+# Build with 3DGS enabled (CUDA + LibTorch + TensorRT); override paths & GPU arch as needed
+CUDA_HOME=/usr/local/cuda-13.0 \
+Torch_DIR=/path/to/torch/share/cmake/Torch \
+TENSORRT_ROOT=/path/to/TensorRT \
+CMAKE_CUDA_ARCHITECTURES=89 \
+bash ./scripts/build_ros2_gs3d.sh
+
+# CPU-only build (disables 3DGS module)
+bash ./scripts/build_ros2_gs3d.sh --cpu
+```
+
+This generates `bin/run_slam_offline` and `build/lightning/src/core/gs3d/liblightning.gs3d.so`.
+
+### 3. Running Offline 3DGS Reconstruction
+
+#### Mode A: End-to-End LIO + Loop Closing + Offline 3DGS
+
+1. Choose or adapt a reference config in `config/`:
+   - Street / campus (Livox + Pinhole): `config/default_fastlivo2_planar_gs.yaml`
+   - Outdoor multi-sensor (Ouster / Velodyne + SAM3): `config/default_vbr_gs.yaml`, `config/default_s3e_campus_gs.yaml`, `config/default_uosm_campus_gs.yaml`
+   - Quadruped robot fisheye (RoboSense 96-beam + KB4): `config/default_a_plus_gs_v2.yaml`
+2. Run offline SLAM + 3DGS reconstruction:
+
+```bash
+source /opt/ros/humble/setup.bash
+./bin/run_slam_offline \
+  --input_bag <path/to/ros2_bag_dir_or_db3> \
+  --config ./config/default_fastlivo2_planar_gs.yaml \
+  --output_dir ./results/my_3dgs_scene
+```
+
+#### Mode B: Offline 3DGS with External High-Precision Trajectory & Global Map
+
+When a high-precision multi-LiDAR/RTK map (`map.pcd`) and TUM trajectory (`timestamp x y z qx qy qz qw`, world-frame IMU pose) are already available, skip LIO and feed them directly:
+
+```bash
+# (Optional) Fuse low-rate drift-free keyframes with high-rate IMU/odometry into a 100 Hz trajectory
+python3 ./scripts/fuse_l2_imu_poses.py \
+  --l2_poses_db3 <poses_0.db3> \
+  --sensor_bag_db3 <sensor_bag_0.db3> \
+  --calib_yaml <calibration_results.yaml> \
+  --output_tum ./results/fused_100hz_imu.txt
+
+# Run offline 3DGS with external poses and global PCD
+source /opt/ros/humble/setup.bash
+./bin/run_slam_offline \
+  --input_bag <path/to/ros2_bag> \
+  --config ./config/default_a_plus_gs_v2.yaml \
+  --output_dir ./results/my_external_3dgs \
+  --external_pose_file ./results/fused_100hz_imu.txt \
+  --external_map_pcd <path/to/map.pcd> \
+  --external_max_pose_gap 0.2
+```
+
+### 4. Outputs & Interactive Viewer
+
+Outputs saved under `<output_dir>/`:
+- SLAM map & trajectory: `global.pcd`, `traj_opt.txt`, `map.pgm`
+- 3DGS assets (`<output_dir>/gs3d/`):
+  - `point_cloud.ply` (3DGS model)
+  - `planar_atlas/` (differentiable planar texture atlas & textured OBJ mesh)
+  - `cameras.json`, `training_curve.csv`, `stage1_vis/`, `stage2_vis/`, `render/`, `render_depth/`
+  - `tour.mp4` (auto-exported 720p flythrough video when `gs3d.save_tour_video: true`)
+
+Launch the interactive Web 3DGS viewer (supports RGB, PlanarAtlas hybrid, Depth, Cyber Depth modes and offline `--export-video`):
+
+```bash
+python3 ./scripts/gs3d_remote_viewer.py \
+  --data-dir ./results \
+  --scene my_3dgs_scene \
+  --port 8088
+```
+
+### 5. Key `gs3d` Configuration Options
+
+- `system.with_3dgs`: Enable/disable 3DGS module
+- `gs3d.camera`: Camera intrinsics, `camera_model` (`"pinhole"` or `"kb4"` fisheye), `cam_to_imu_R/t`, `img_time_offset`
+- `gs3d.image_skip` / `gs3d.select_every_k_frame`: Image subsampling stride and train/novel split stride
+- `gs3d.use_planar_atlas` / `gs3d.planar_atlas_include_walls` / `gs3d.planar_atlas_texel_size` / `gs3d.planar_atlas_max_dim`: Hybrid planar texture atlas controls
+- `gs3d.use_sam3_masks` / `gs3d.mask_sky` / `gs3d.mask_dynamic`: Outdoor sky and dynamic object semantic masking
+- `gs3d.offline_min_passes_per_view` / `gs3d.offline_batch_size` / `gs3d.offline_max_gaussians`: Large-scale adaptive training schedule (`0` = unlimited Gaussians)
+- `gs3d.save_tour_video`: Automatic 720p flythrough MP4 export after reconstruction
+
+---
 
 ## Testing on Datasets
 

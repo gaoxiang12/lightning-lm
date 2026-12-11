@@ -16,11 +16,14 @@
 #endif
 
 #include <pcl/filters/voxel_grid.h>
+#include <pcl/io/pcd_io.h>
 #include <yaml-cpp/yaml.h>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <opencv2/opencv.hpp>
+#include <sstream>
 
 namespace lightning {
 
@@ -565,6 +568,180 @@ void SlamSystem::Spin() {
     if (options_.online_mode_ && node_ != nullptr) {
         spin(node_);
     }
+}
+
+bool SlamSystem::LoadExternalTrajectory(const std::string& tum_file, double max_pose_gap) {
+    std::ifstream ifs(tum_file);
+    if (!ifs.is_open()) {
+        LOG(ERROR) << "Failed to open external TUM trajectory file: " << tum_file;
+        return false;
+    }
+
+    external_poses_.clear();
+    external_kfs_.clear();
+    external_max_pose_gap_ = max_pose_gap;
+    external_frame_count_ = 0;
+
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream iss(line);
+        double ts = 0.0, tx = 0.0, ty = 0.0, tz = 0.0, qx = 0.0, qy = 0.0, qz = 0.0, qw = 1.0;
+        if (!(iss >> ts >> tx >> ty >> tz >> qx >> qy >> qz >> qw)) continue;
+        Quatd q(qw, qx, qy, qz);
+        if (q.norm() < 1e-6) continue;
+        q.normalize();
+        external_poses_.emplace_back(ts, SE3(q, Vec3d(tx, ty, tz)));
+    }
+
+    if (external_poses_.size() < 2) {
+        LOG(ERROR) << "External trajectory has fewer than 2 valid poses: " << tum_file;
+        return false;
+    }
+
+    std::sort(external_poses_.begin(), external_poses_.end());
+    external_kfs_.reserve(std::min<size_t>(external_poses_.size(), 4096));
+    double last_kf_ts = -1e18;
+    for (size_t i = 0; i < external_poses_.size(); ++i) {
+        if (i > 0 && i + 1 < external_poses_.size() && (external_poses_[i].timestamp_ - last_kf_ts) < 0.20) {
+            continue;
+        }
+        last_kf_ts = external_poses_[i].timestamp_;
+        NavState state;
+        state.timestamp_ = external_poses_[i].timestamp_;
+        state.pos_ = external_poses_[i].pose_.translation();
+        state.rot_ = external_poses_[i].pose_.so3();
+        auto kf = std::make_shared<Keyframe>(static_cast<unsigned long>(external_kfs_.size()), nullptr, state);
+        kf->SetOptPose(external_poses_[i].pose_);
+        external_kfs_.push_back(kf);
+    }
+
+    LOG(INFO) << "[ExternalPose] Loaded " << external_poses_.size() << " poses from " << tum_file
+              << " (t=[" << std::fixed << std::setprecision(3) << external_poses_.front().timestamp_ << ", "
+              << external_poses_.back().timestamp_ << "], max_pose_gap=" << max_pose_gap << "s)";
+    return true;
+}
+
+bool SlamSystem::InterpolateExternalPose(double t, SE3& out_pose) const {
+    if (external_poses_.size() < 2) return false;
+    if (t < external_poses_.front().timestamp_ || t > external_poses_.back().timestamp_) return false;
+
+    auto it = std::lower_bound(external_poses_.begin(), external_poses_.end(), TimedPose(t, SE3()));
+    if (it == external_poses_.begin()) {
+        out_pose = it->pose_;
+        return true;
+    }
+    if (it == external_poses_.end()) {
+        out_pose = external_poses_.back().pose_;
+        return true;
+    }
+
+    const auto& p1 = *it;
+    const auto& p0 = *(it - 1);
+    double dt = p1.timestamp_ - p0.timestamp_;
+    if (dt < 1e-9) {
+        out_pose = p0.pose_;
+        return true;
+    }
+    if (external_max_pose_gap_ > 0.0 && dt > external_max_pose_gap_) {
+        return false;
+    }
+    double alpha = std::clamp((t - p0.timestamp_) / dt, 0.0, 1.0);
+    Vec3d trans = (1.0 - alpha) * p0.pose_.translation() + alpha * p1.pose_.translation();
+    Quatd q = p0.pose_.unit_quaternion().slerp(alpha, p1.pose_.unit_quaternion());
+    q.normalize();
+    out_pose = SE3(q, trans);
+    return true;
+}
+
+void SlamSystem::ProcessImageExternal(const ImageFrame::Ptr& img) {
+    if (running_ == false || external_poses_.size() < 2) return;
+#ifdef LIGHTNING_ENABLE_3DGS
+    if (options_.with_3dgs_ && lidar_cam_sync_ && gs3d_) {
+        GSFrame::Ptr frame;
+        auto interp_fn = [this](double t, SE3& out_pose) { return InterpolateExternalPose(t, out_pose); };
+        if (lidar_cam_sync_->MakeExternalFrame(img, interp_fn, frame) && frame) {
+            gs3d_->PushFrame(frame);
+            ++external_frame_count_;
+        }
+    }
+#endif
+}
+
+bool SlamSystem::SaveMapExternal(const std::string& map_pcd_path, const std::string& path) {
+    std::string save_path = path;
+    if (save_path.empty()) {
+        save_path = "./data/" + map_name_ + "/";
+    }
+
+    if (external_kfs_.empty()) {
+        LOG(ERROR) << "[ExternalPose] No external keyframes loaded.";
+        return false;
+    }
+
+    pcl::PointCloud<pcl::PointXYZI>::Ptr raw_xyzi(new pcl::PointCloud<pcl::PointXYZI>());
+    if (pcl::io::loadPCDFile<pcl::PointXYZI>(map_pcd_path, *raw_xyzi) != 0 || raw_xyzi->empty()) {
+        LOG(ERROR) << "[ExternalPose] Failed to load external map PCD: " << map_pcd_path;
+        return false;
+    }
+
+    CloudPtr global_map_gs(new PointCloudType());
+    global_map_gs->reserve(raw_xyzi->size());
+    for (const auto& p : raw_xyzi->points) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+        PointType pt;
+        pt.x = p.x;
+        pt.y = p.y;
+        pt.z = p.z;
+        pt.intensity = p.intensity;
+        pt.time = 0.0;
+        global_map_gs->push_back(pt);
+    }
+    global_map_gs->is_dense = false;
+    global_map_gs->height = 1;
+    global_map_gs->width = global_map_gs->size();
+    LOG(INFO) << "[ExternalPose] Loaded external global map: " << global_map_gs->size() << " pts from "
+              << map_pcd_path << " (synced image frames=" << external_frame_count_ << ")";
+
+    if (!std::filesystem::exists(save_path)) {
+        std::filesystem::create_directories(save_path);
+    } else {
+        std::filesystem::remove_all(save_path);
+        std::filesystem::create_directories(save_path);
+    }
+
+    // 保存降采样 global.pcd 与外部轨迹 traj_opt.txt
+    CloudPtr global_map_10cm(new PointCloudType());
+    pcl::VoxelGrid<PointType> voxel;
+    voxel.setLeafSize(0.1f, 0.1f, 0.1f);
+    voxel.setInputCloud(global_map_gs);
+    voxel.filter(*global_map_10cm);
+    global_map_10cm->is_dense = false;
+    global_map_10cm->height = 1;
+    global_map_10cm->width = global_map_10cm->size();
+    pcl::io::savePCDFileBinaryCompressed(save_path + "/global.pcd", *global_map_10cm);
+
+    {
+        std::ofstream f_opt(save_path + "/traj_opt.txt");
+        f_opt << std::fixed << std::setprecision(9);
+        for (const auto& kf : external_kfs_) {
+            const double ts = kf->GetState().timestamp_;
+            const SE3 pose = kf->GetOptPose();
+            const Vec3d t = pose.translation();
+            const Quatd q = pose.unit_quaternion();
+            f_opt << ts << " " << t.x() << " " << t.y() << " " << t.z() << " " << q.x() << " " << q.y() << " "
+                  << q.z() << " " << q.w() << "\n";
+        }
+    }
+
+#ifdef LIGHTNING_ENABLE_3DGS
+    if (options_.with_3dgs_ && gs3d_ && gs3d_->IsOfflineNDTMode()) {
+        gs3d_->BuildOfflineFromNDT(global_map_gs, external_kfs_, save_path + "/gs3d");
+    }
+#endif
+
+    LOG(INFO) << "[ExternalPose] map saved to " << save_path;
+    return true;
 }
 
 }  // namespace lightning

@@ -156,7 +156,8 @@ void LidarCamSync::AddImage(const ImageFrame::Ptr& img) {
 
     cv::Mat processed = img->image_;
     if (processed.cols != opt_.width || processed.rows != opt_.height) {
-        cv::resize(processed, processed, cv::Size(opt_.width, opt_.height));
+        const int interp = (opt_.width < processed.cols || opt_.height < processed.rows) ? cv::INTER_AREA : cv::INTER_LINEAR;
+        cv::resize(processed, processed, cv::Size(opt_.width, opt_.height), 0.0, 0.0, interp);
     }
     if (has_distortion_) {
         cv::Mat undist;
@@ -399,6 +400,72 @@ void LidarCamSync::PopSyncedFrames(std::vector<GSFrame::Ptr>& out_frames) {
 
         out_frames.push_back(std::move(frame));
     }
+}
+
+bool LidarCamSync::MakeExternalFrame(const ImageFrame::Ptr& img,
+                                     const std::function<bool(double, SE3&)>& pose_interp_fn,
+                                     GSFrame::Ptr& out_frame) {
+    if (!initialized_ || !img || img->image_.empty() || !pose_interp_fn) return false;
+    if (opt_.image_skip > 1 && (image_count_++ % static_cast<size_t>(opt_.image_skip) != 0)) {
+        return false;
+    }
+
+    const double t_target = img->timestamp_ + opt_.img_time_offset;
+    SE3 T_w_imu;
+    if (!pose_interp_fn(t_target, T_w_imu)) {
+        return false;
+    }
+
+    cv::Mat processed = img->image_;
+    if (processed.cols != opt_.width || processed.rows != opt_.height) {
+        const int interp = (opt_.width < processed.cols || opt_.height < processed.rows) ? cv::INTER_AREA : cv::INTER_LINEAR;
+        cv::resize(processed, processed, cv::Size(opt_.width, opt_.height), 0.0, 0.0, interp);
+    }
+    if (has_distortion_) {
+        cv::Mat undist;
+        cv::remap(processed, undist, map1_, map2_, cv::INTER_LINEAR);
+        processed = undist;
+    } else {
+        processed = processed.clone();
+    }
+
+    const SE3 T_imu_cam(opt_.R_imu_cam, opt_.t_imu_cam);
+    const SE3 T_w_cam = T_w_imu * T_imu_cam;
+
+    auto frame = std::make_shared<GSFrame>();
+    frame->timestamp_ = t_target;
+    frame->T_w_cam_ = T_w_cam;
+    frame->image_bgr_ = std::move(processed);
+    frame->has_anchor_kf_ = false;
+
+    // 中心差分估计相机本体瞬时 6D 速度 [omega_c; v_c]（用于离线全局 1-DoF 时间偏移标定）
+    const double eps_t = 0.01;
+    SE3 T_w_imu_m, T_w_imu_p;
+    bool ok_m = pose_interp_fn(t_target - eps_t, T_w_imu_m);
+    bool ok_p = pose_interp_fn(t_target + eps_t, T_w_imu_p);
+    if (ok_m && ok_p) {
+        SE3 T_cam_m = T_w_imu_m * T_imu_cam;
+        SE3 T_cam_p = T_w_imu_p * T_imu_cam;
+        SE3 T_rel = T_cam_m.inverse() * T_cam_p;
+        double inv_dt = 1.0 / (2.0 * eps_t);
+        frame->cam_twist_.head<3>() = T_rel.so3().log() * inv_dt;
+        frame->cam_twist_.tail<3>() = T_rel.translation() * inv_dt;
+    } else if (ok_m) {
+        SE3 T_cam_m = T_w_imu_m * T_imu_cam;
+        SE3 T_rel = T_cam_m.inverse() * T_w_cam;
+        double inv_dt = 1.0 / eps_t;
+        frame->cam_twist_.head<3>() = T_rel.so3().log() * inv_dt;
+        frame->cam_twist_.tail<3>() = T_rel.translation() * inv_dt;
+    } else if (ok_p) {
+        SE3 T_cam_p = T_w_imu_p * T_imu_cam;
+        SE3 T_rel = T_w_cam.inverse() * T_cam_p;
+        double inv_dt = 1.0 / eps_t;
+        frame->cam_twist_.head<3>() = T_rel.so3().log() * inv_dt;
+        frame->cam_twist_.tail<3>() = T_rel.translation() * inv_dt;
+    }
+
+    out_frame = std::move(frame);
+    return true;
 }
 
 }  // namespace lightning::gs3d

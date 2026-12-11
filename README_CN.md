@@ -21,8 +21,17 @@ Lightning-LM特性：
 11. [done] 离线与在线两种验证方案。离线可以断点调试，一致性强。在线可以多线程并发，处理速度快，可以设置动态跳帧，占用低。
 12. [done] 基于外推器和平滑器的高频率输出，平滑因子可调
 13. [done] 高性能计算：以上这些特性在纯CPU端不到一个核心就可以运行（在线定位0.8个核，建图1.2个核，32线雷达，无UI情况）
+14. [done] **紧耦合 3D Gaussian Splatting（3DGS）重建模块**：支持离线 0.5 m NDT-Anchored 3DGS、原生 C++/CUDA 混合可微平面贴图（`PlanarAtlas` + 4 级各向异性 Mip）、RaDe-GS / 中位深度渲染、离线多帧射线动态点云滤除、PromptDA-Large 深度补全、SAM3 室外天空/动态掩码、7-DoF 雷视时空联合自标定、3D 双边网格曝光补偿、外部高精度轨迹/地图直接导入、自动导出 720p 漫游视频及 Web 交互式 3D 渲染查看器。
 
 ## 更新
+
+### 2026.12.11
+
+- **新增完整 3DGS 建图与混合平面渲染模块**（`ENABLE_3DGS=ON`）：
+  - 集成离线 0.5 m NDT-Anchored 3DGS、`PlanarAtlas` 可微平面纹理图集（Early-Z 遮挡裁切、墙面软透明混合、4 级各向异性 Mip）、RaDe-GS 射线-椭球深度与推理期 Hybrid Median Depth、AbsGS 增密、Mip-Splatting、Depth Distortion 与 LiDAR Free-Space 雕空。
+  - 新增离线多关键帧射线自由空间动态点云滤除（`DynamicPointFilter`）及可选 SAM3 天空/行人/骑行者语义掩码。
+  - 支持 KB4 广角鱼眼去畸变、`cv::INTER_AREA` 抗混叠缩放、外部高精度 TUM 轨迹 + 全局地图 PCD 直接驱动离线 3DGS（`--external_pose_file` / `--external_map_pcd`）及 100 Hz 融合轨迹脚本（`scripts/fuse_l2_imu_poses.py`）。
+  - 新增 720p 科技感漫游视频自动导出（`tour.mp4`）与交互式 Web 3DGS 查看器（`scripts/gs3d_remote_viewer.py`）。
 
 ### 2026.4.2
 
@@ -91,6 +100,19 @@ Lightning-LM特性：
 - 斜装的DEMO
   ![](./doc/demo_github.png)
 
+- **3DGS 紧耦合重建演示视频**
+  - 机器狗自采 625 m 室外小区（1280×1024 + 100 Hz 融合轨迹 + 地面 `PlanarAtlas`，246.5 万高斯）：
+
+    ![](./doc/demo_3dgs_a_plus.gif)
+
+    完整漫游视频：[doc/demo_3dgs_a_plus.mp4](./doc/demo_3dgs_a_plus.mp4)
+
+  - FAST-LIVO2 `Retail_Street` 街区（混合 `PlanarAtlas` + 3DGS，125.1 万高斯，深度 MAE 0.139 m）：
+
+    ![](./doc/demo_3dgs_retail_street.gif)
+
+    完整漫游视频：[doc/demo_3dgs_retail_street.mp4](./doc/demo_3dgs_retail_street.mp4)
+
 ## 编译
 
 ### 环境
@@ -126,6 +148,110 @@ Ubuntu 20.04 应该也可行，未测试。
 ```ros2 run lightning run_slam_offline --input_bag ~/data/NCLT/20130110/20130110.db3 --config ./config/default_nclt.yaml```
 
 如果希望调用在线的版本，则将offline部分改成online即可。
+
+---
+
+## 3DGS 重建编译与使用
+
+### 1. 额外依赖（仅开启 `ENABLE_3DGS=ON` 时需要）
+
+- **NVIDIA GPU + CUDA Toolkit**（推荐 CUDA 12.x / 13.x）
+- **LibTorch（C++ PyTorch CUDA 版）**
+- **TensorRT 10.x**（用于 PromptDA-Large / SPNet 深度补全加速）
+- **预训练权重**（放置于 `ckpt/` 目录）：
+  - `ckpt/promptda_vitl_518_644.engine`（可通过 `ckpt/export_promptda_onnx.py` 导出 ONNX 并转 TensorRT Engine）
+  - 可选：`ckpt/spnet_512_640.engine`（若开启旧版在线 SPNet 补全）
+  - 可选：**SAM3 语义掩码环境**（仅室外开启 `gs3d.use_sam3_masks: true` 时需要，用于自动剔除天空与动态行人/骑行者）
+
+### 2. 编译 3DGS 模块
+
+推荐使用一键编译脚本 [scripts/build_ros2_gs3d.sh](./scripts/build_ros2_gs3d.sh)：
+
+```bash
+# 开启 3DGS（CUDA + LibTorch + TensorRT），可通过环境变量覆盖本机路径与显卡架构
+CUDA_HOME=/usr/local/cuda-13.0 \
+Torch_DIR=/path/to/torch/share/cmake/Torch \
+TENSORRT_ROOT=/path/to/TensorRT \
+CMAKE_CUDA_ARCHITECTURES=89 \
+bash ./scripts/build_ros2_gs3d.sh
+
+# 若仅需纯 CPU 激光 SLAM（不编译 3DGS）
+bash ./scripts/build_ros2_gs3d.sh --cpu
+```
+
+编译完成后会在 `bin/` 下生成可执行程序 `bin/run_slam_offline` 及 `build/lightning/src/core/gs3d/liblightning.gs3d.so`。
+
+### 3. 运行离线 3DGS 重建
+
+#### 方式 A：标准 LIO + 闭环 + 离线 3DGS（一体化端到端）
+
+1. 参考 `config/` 下的预设配置准备自己的 yaml：
+   - 室内/街区（Livox + Pinhole）：`config/default_fastlivo2_planar_gs.yaml`
+   - 室外大场景（Ouster / Velodyne + SAM3）：`config/default_vbr_gs.yaml`、`config/default_s3e_campus_gs.yaml`、`config/default_uosm_campus_gs.yaml`
+   - 机器狗广角鱼眼（RoboSense 96 线 + KB4 鱼眼）：`config/default_a_plus_gs_v2.yaml`
+2. 运行离线建图与 3DGS 重建：
+
+```bash
+source /opt/ros/humble/setup.bash
+./bin/run_slam_offline \
+  --input_bag <path/to/ros2_bag_dir_or_db3> \
+  --config ./config/default_fastlivo2_planar_gs.yaml \
+  --output_dir ./results/my_3dgs_scene
+```
+
+#### 方式 B：复用外部高精度轨迹与全局点云地图（跳过 LIO）
+
+若已有更高精度的多雷达/RTK 离线建图结果（TUM 轨迹 `timestamp x y z qx qy qz qw`，世界系 IMU 位姿 + `map.pcd`），可直接驱动离线 3DGS：
+
+```bash
+# （可选）将低频无漂移关键帧位姿与包内高频 IMU/里程计融合为 100 Hz 轨迹
+python3 ./scripts/fuse_l2_imu_poses.py \
+  --l2_poses_db3 <poses_0.db3> \
+  --sensor_bag_db3 <sensor_bag_0.db3> \
+  --calib_yaml <calibration_results.yaml> \
+  --output_tum ./results/fused_100hz_imu.txt
+
+# 直接导入外部轨迹与全局地图跑 3DGS
+source /opt/ros/humble/setup.bash
+./bin/run_slam_offline \
+  --input_bag <path/to/ros2_bag> \
+  --config ./config/default_a_plus_gs_v2.yaml \
+  --output_dir ./results/my_external_3dgs \
+  --external_pose_file ./results/fused_100hz_imu.txt \
+  --external_map_pcd <path/to/map.pcd> \
+  --external_max_pose_gap 0.2
+```
+
+### 4. 输出产物与交互式查看
+
+重建完成后，在 `<output_dir>/` 下会生成：
+- 激光地图与轨迹：`global.pcd`、`traj_opt.txt`、`map.pgm`
+- 3DGS 资产（`<output_dir>/gs3d/`）：
+  - `point_cloud.ply`（标准 3DGS 点云模型）
+  - `planar_atlas/`（混合可微平面贴图与带纹理 OBJ 网格）
+  - `cameras.json`、`training_curve.csv`、`stage1_vis/`、`stage2_vis/`、`render/`、`render_depth/`
+  - `tour.mp4`（开启 `gs3d.save_tour_video: true` 时自动导出的 720p 漫游视频）
+
+启动 Web 交互式 3DGS 查看器（支持 RGB、PlanarAtlas 混合、深度、赛博深度等多种渲染模式及离线视频导出）：
+
+```bash
+python3 ./scripts/gs3d_remote_viewer.py \
+  --data-dir ./results \
+  --scene my_3dgs_scene \
+  --port 8088
+```
+
+### 5. 常用 `gs3d` 配置项速查
+
+- `system.with_3dgs`：总开关（`true/false`）
+- `gs3d.camera`：相机内参、`camera_model`（`"pinhole"` 或 `"kb4"` 鱼眼）、`cam_to_imu_R/t` 外参及 `img_time_offset`
+- `gs3d.image_skip` / `gs3d.select_every_k_frame`：输入抽帧步长与训练/测试视角划分步长
+- `gs3d.use_planar_atlas` / `gs3d.planar_atlas_include_walls` / `gs3d.planar_atlas_texel_size` / `gs3d.planar_atlas_max_dim`：混合平面贴图开关、是否含墙面、物理 texel 分辨率及最大画布尺寸
+- `gs3d.use_sam3_masks` / `gs3d.mask_sky` / `gs3d.mask_dynamic`：室外天空与动态物体语义掩码开关
+- `gs3d.offline_min_passes_per_view` / `gs3d.offline_batch_size` / `gs3d.offline_max_gaussians`：大场景自适应训练轮数、多视角梯度累积批大小与高斯数上限（`0` 表示不设硬上限）
+- `gs3d.save_tour_video`：建图完成后是否自动导出 720p 漫游视频
+
+---
 
 ## 在数据集上测试
 

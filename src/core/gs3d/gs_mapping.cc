@@ -859,7 +859,7 @@ struct GSMapping::Impl {
             std::filesystem::create_directories(save_path);
             std::ofstream ofs(save_path + "/cameras.json");
             if (ofs.is_open()) {
-                ofs << std::setprecision(10) << "[\n";
+                ofs << std::fixed << std::setprecision(9) << "[\n";
                 for (size_t vi = 0; vi < views.size(); ++vi) {
                     const auto& v = views[vi];
                     ofs << "  {\"frame_idx\":" << v.frame_idx
@@ -1263,6 +1263,7 @@ struct GSMapping::Impl {
             PlanarAtlasOptions pa_opt;
             pa_opt.include_walls = params_.planar_atlas_include_walls;
             pa_opt.texel_size = params_.planar_atlas_texel_size;
+            pa_opt.max_atlas_dim = params_.planar_atlas_max_dim;
             pa_opt.max_rms_m = params_.planar_atlas_max_rms;
             pa_opt.cull_thick_m = params_.planar_atlas_cull_thick;
             pa_opt.min_voxels = params_.planar_atlas_min_voxels;

@@ -310,8 +310,8 @@ void PlanarAtlas::PackAtlasAndUploadGPU() {
         total_area += static_cast<double>(p.W_tex + 2 * pad) * static_cast<double>(p.H_tex + 2 * pad);
     }
 
-    // Automatic outdoor atlas budget guard: cap single canvas to ~5120x5120 isotropically so huge campuses never OOM
-    constexpr double kMaxAtlasCanvasDim = 5120.0;
+    // Automatic outdoor atlas budget guard: cap single canvas to max_atlas_dim isotropically so huge campuses never OOM
+    const double kMaxAtlasCanvasDim = static_cast<double>(std::max(1024, opt_.max_atlas_dim));
     const double est_dim = std::sqrt(total_area * 1.25);
     if (est_dim > kMaxAtlasCanvasDim) {
         const double inv_s = est_dim / kMaxAtlasCanvasDim;

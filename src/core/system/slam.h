@@ -19,6 +19,7 @@
 #include "common/image_frame.h"
 #include "common/imu.h"
 #include "common/keyframe.h"
+#include "common/timed_pose.h"
 #include "core/maps/dynamic_point_filter.h"
 
 namespace lightning {
@@ -90,6 +91,18 @@ class SlamSystem {
     /// 返回当前已生成的关键帧数量
     size_t GetKeyframeCount() const;
 
+    /// 加载外部高精度 TUM 轨迹（timestamp x y z qx qy qz qw，世界系下 IMU 位姿），跳过 LIO 直接用于离线 3DGS
+    bool LoadExternalTrajectory(const std::string& tum_file, double max_pose_gap = 1.0);
+
+    /// 使用已加载的外部高精度轨迹处理图像帧
+    void ProcessImageExternal(const ImageFrame::Ptr& img);
+
+    /// 返回外部轨迹模式下已同步送入 3DGS 的图像帧数
+    size_t GetExternalFrameCount() const { return external_frame_count_; }
+
+    /// 使用外部高精度全局点云 PCD 与外部轨迹保存地图并运行离线 3DGS 重建
+    bool SaveMapExternal(const std::string& map_pcd_path, const std::string& path = "");
+
    private:
     /// ros端保存地图的实现
     void SaveMap(const SaveMapService::Request::SharedPtr request, SaveMapService::Response::SharedPtr response);
@@ -126,6 +139,13 @@ class SlamSystem {
     rclcpp::Subscription<sensor_msgs::msg::CompressedImage>::SharedPtr comp_image_sub_ = nullptr;
 
     void DispatchSyncedGSFrames();
+
+    bool InterpolateExternalPose(double t, SE3& out_pose) const;
+
+    std::vector<TimedPose> external_poses_;
+    std::vector<Keyframe::Ptr> external_kfs_;
+    double external_max_pose_gap_ = 1.0;
+    size_t external_frame_count_ = 0;
 };
 }  // namespace lightning
 

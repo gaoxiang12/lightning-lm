@@ -145,6 +145,7 @@ struct GSParams {
     bool use_planar_atlas = false;
     bool planar_atlas_include_walls = true;
     double planar_atlas_texel_size = 0.012;
+    int planar_atlas_max_dim = 5120;
     double planar_atlas_max_rms = 0.045;
     double planar_atlas_cull_thick = 0.06;
     int planar_atlas_min_voxels = 12;
@@ -296,6 +297,7 @@ struct GSParams {
         if (gs["planar_atlas_include_walls"])
             planar_atlas_include_walls = gs["planar_atlas_include_walls"].as<bool>();
         if (gs["planar_atlas_texel_size"]) planar_atlas_texel_size = gs["planar_atlas_texel_size"].as<double>();
+        if (gs["planar_atlas_max_dim"]) planar_atlas_max_dim = gs["planar_atlas_max_dim"].as<int>();
         if (gs["planar_atlas_max_rms"]) planar_atlas_max_rms = gs["planar_atlas_max_rms"].as<double>();
         if (gs["planar_atlas_cull_thick"]) planar_atlas_cull_thick = gs["planar_atlas_cull_thick"].as<double>();
         if (gs["planar_atlas_min_voxels"]) planar_atlas_min_voxels = gs["planar_atlas_min_voxels"].as<int>();

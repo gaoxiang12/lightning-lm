@@ -29,6 +29,7 @@ struct PlanarAtlasOptions {
     double max_rms_m = 0.045;        // maximum point-to-plane RMS thickness (m)
     double texel_size = 0.012;       // target physical texel size (m/px)
     int max_tex_dim = 2048;          // max per-plane texture dimension (px)
+    int max_atlas_dim = 5120;        // max total atlas canvas dimension (px)
     double cull_thick_m = 0.06;      // normal band half-thickness for planar Gaussian skipping/culling (m)
     int warm_epochs = 6;             // Stage-1 warm-start epochs before auto glass hole-punching
     bool auto_glass_punch = true;    // automatically punch out high-residual glass/parallax wall patches
