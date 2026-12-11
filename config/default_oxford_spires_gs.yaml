@@ -1,0 +1,222 @@
+# Lightning-LM + 3DGS configuration for Oxford Spires Dataset (Frontier backpack: Hesai QT64 + Alphasense 3x Fisheye RGB + 400Hz IMU)
+# Calibration: 2024-06-29 (recommended by official README for 2024-07-09 New College sequences)
+common:
+  dataset: "oxford_spires"
+  lidar_topic: "/hesai/pandar"
+  livox_lidar_topic: "/livox/lidar"
+  imu_topic: "/alphasense_driver_ros/imu"
+  image_topic: "/alphasense_driver_ros/cam0/debayered/image/compressed"
+  image_compressed: true
+
+# AA-FasterLIO 参数（适配 Hesai QT64: PointCloud2 x/y/z/intensity(f32)/timestamp(f64 Unix sec) -> lidar_type=4）
+fasterlio:
+  lidar_type: 4                # PointRobotSense matches Hesai Pandar fields (x,y,z,intensity,double timestamp)
+  scan_line: 64
+  blind: 0.8                   # 过滤背包采集者肩部/头部近距自遮挡点
+  time_scale: 1000.0
+
+  skip_lidar_num: 0
+  point_filter_num: 3
+  max_iteration: 5
+  filter_size_scan: 0.25
+  filter_size_map: 0.25
+
+  ivox_grid_resolution: 0.35
+  ivox_nearby_type: 18
+  esti_plane_threshold: 0.1
+
+  use_aa: false
+
+  acc_cov: 0.1
+  gyr_cov: 0.1
+  b_acc_cov: 0.0001
+  b_gyr_cov: 0.0001
+  extrinsic_est_en: false
+  # T_imu_lidar = inv(T_cam0_imu) * T_cam0_lidar from calibration-sequences-2024-06-29/cam-lidar-imu.yaml
+  extrinsic_T: [ -0.0001307, -0.0188129,  0.0834981 ]
+  extrinsic_R: [ -0.0115643, -0.9999317,  0.0017033,
+                  0.9999325, -0.0115661, -0.0010622,
+                  0.0010818,  0.0016909,  0.9999980 ]
+  keep_first_imu_estimation: false
+  kf_dis_th: 0.6
+  kf_angle_th: 5.0
+
+  enable_icp_part: false
+  plane_icp_weight: 200.0
+  min_pts: 300
+  imu_filter: false
+  proj_kfs: false
+
+g2p5:
+  esti_floor: false
+  lidar_height: 0.0
+  floor_height: -1.5
+  min_th_floor: 0.50
+  max_th_floor: 1.0
+  grid_map_resolution: 0.2
+
+system:
+  with_loop_closing: true
+  with_ui: false
+  with_2dui: false
+  with_g2p5: true
+  with_3dgs: true
+  step_on_kf: false
+
+  enable_lidar_loc_skip: false
+  enable_lidar_loc_rviz: false
+  enable_lidar_odom_skip: false
+  evaluation: false
+  lidar_loc_skip_num: 4
+  lidar_odom_skip_num: 2
+  map_path: ./results/oxford_spires_new_college_01/
+  pub_tf: true
+
+loop_closing:
+  loop_kf_gap: 20
+  min_id_interval: 20
+  closest_id_th: 50
+  max_range: 25.0
+  ndt_score_th: 2.0
+  with_height: false
+
+roi:
+  height_max: 50.0
+  height_min: -50.0
+  range_max: 60.0
+  range_min: 0.8
+
+ui:
+  car_length: 1.0
+  car_width: 0.8
+  car_height: 1.0
+  scans: 1
+
+### 3D Gaussian Splatting 配置 =========================================================
+gs3d:
+  camera:
+    # Alphasense cam0 (forward) 1440x1080 -> 0.5x downsampled to 720x540 (equidistant/fisheye)
+    width: 720
+    height: 540
+    fx: 350.007568
+    fy: 349.394224
+    cx: 356.391454
+    cy: 279.989099
+    camera_model: "fisheye"
+    d0: -0.04658466
+    d1: 0.01332315
+    d2: -0.01264608
+    d3: 0.00353808
+    d4: 0.0
+    # T_imu_cam0 = inv(T_cam0_imu) from calibration-sequences-2024-06-29/cam-lidar-imu.yaml
+    cam_to_imu_t: [ -0.0003562, -0.0690118,  0.0048397 ]
+    cam_to_imu_R: [ -0.9999626, -0.0053109,  0.0068288,
+                    -0.0068502,  0.0040282, -0.9999684,
+                     0.0052833, -0.9999778, -0.0040645 ]
+    img_time_offset: 0.0
+    undistort_image: true
+
+  depth_window_scans: 5
+  lidar_skip: 10
+  image_skip: 2
+  min_depth: 0.5
+  start_delay: 1.0
+
+  select_every_k_frame: 5
+  depth_completion: true
+  patch_size: 6
+  max_depth: 25.0
+  engine_path: /home/gaoxiang/data/Code/Gaussian-LIC/ckpt/spnet_512_640.engine
+  promptda_engine_path: /home/gaoxiang/data/Code/Gaussian-LIC/ckpt/promptda_vitl_518_644.engine
+  lpips_path: /home/gaoxiang/data/Code/Gaussian-LIC/src/core/gs3d/lpips
+  evaluate_on_save: true
+  save_render_images: true
+
+  sh_degree: 3
+  white_background: false
+  random_background: false
+  convert_SHs_python: false
+  compute_cov3D_python: false
+  lambda_erank: 0.0
+  scaling_scale: 1.0
+
+  max_iters: 100
+  position_lr: 0.0003
+  feature_lr: 0.0050
+  opacity_lr: 0.05
+  scaling_lr: 0.005
+  rotation_lr: 0.001
+  lambda_dssim: 0.2
+  optimize_depth: true
+  lambda_depth: 0.015
+  lambda_lidar_depth: 0.08
+  mask_sky: true
+  mask_dynamic: true
+  lambda_sky_empty: 0.25
+  sky_empty_erode_px: 2
+  max_gaussian_scale: 0.80
+  max_gaussian_aspect: 45.0
+  use_sam3_masks: true
+  sam3_mask_test_views: true
+  sam3_python_bin: /data/gaoxiang/Code/starVLA/.venv-sam3/bin/python
+  sam3_script_path: ./scripts/sam3_mask_worker.py
+  sam3_weights_path: /data/gaoxiang/Code/starVLA/playground/Pretrained/sam3
+  sam3_sky_prompts: "sky"
+  sam3_dyn_prompts: "person"
+  sam3_batch_size: 8
+  iteration_decay: false
+
+  apply_exposure: true
+  exposure_lr: 0.002
+  use_bilateral_grid: true
+  bilagrid_x: 12
+  bilagrid_y: 8
+  bilagrid_w: 8
+  bilagrid_lr: 0.005
+  bilagrid_tv_weight: 0.05
+  bilagrid_temp_weight: 0.05
+  bilagrid_id_weight: 0.01
+  skybox_points_num: 0
+  skybox_radius: 450
+
+  # 离线紧耦合 0.5m NDT-Anchored 3DGS + Phase 1（SAM 3 + Bilateral Grid + 仅地面 PlanarAtlas）
+  offline_ndt_mode: true
+  stage1_only: false
+  save_stage1_vis: true
+  stage1_vis_num_frames: 8
+  ndt_voxel_size: 0.5
+  ndt_max_normal_bound: 0.04
+  ndt_occ_depth_tol: 0.20
+  ndt_max_depth: 65.0
+  ndt_planar_coarse_stride: 6
+  ndt_planar_fine_stride: 2
+  ndt_grad_threshold: 22.0
+  ndt_max_gs_per_planar: 96
+  ndt_max_pts_per_volumetric: 24
+  ndt_add_completion_free_gs: true
+  ndt_use_map_depth: true
+  ndt_completion_max_depth: 45.0
+  offline_total_iters: 25000
+  offline_min_passes_per_view: 55.0
+  offline_max_total_iters: 150000
+  offline_batch_size: 4
+  offline_spatial_block_size: 35.0
+  offline_hard_view_ratio: 0.25
+  offline_eval_interval: 0
+  offline_max_gaussians: 0
+  refine_extrinsic: true
+  refine_cam_poses: true
+  extrinsic_lr: 0.0005
+  cam_pose_lr: 0.0002
+
+  use_planar_atlas: true
+  planar_atlas_include_walls: false
+  planar_atlas_texel_size: 0.025
+  planar_atlas_max_rms: 0.06
+  planar_atlas_cull_thick: 0.08
+  planar_atlas_min_voxels: 16
+  planar_atlas_warm_epochs: 6
+  planar_atlas_auto_glass_punch: false
+  planar_atlas_lr: 0.015
+  planar_atlas_tv_weight: 0.006
+  planar_atlas_floater_reg: 0.006

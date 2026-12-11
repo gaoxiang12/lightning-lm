@@ -141,6 +141,22 @@ Features of Lightning-LM:
 
     Full flythrough video: [doc/demo_3dgs_retail_street.mp4](./doc/demo_3dgs_retail_street.mp4)
 
+  - **Oxford Spires Historic Colleges — All 4 Sequences** (Hesai QT64 + Alphasense fisheye + ground `PlanarAtlas` + SAM3; 4-sequence mean Novel FG-PSNR **28.03 dB** / SSIM **0.785** / LPIPS **0.1489**):
+
+    ![](./doc/demo_3dgs_oxford_4seq.jpg)
+
+    - `Keble College 03` (27 loop closures, 1.08M Gaussians, Novel FG-PSNR **28.73 dB** / LPIPS **0.1154**):
+
+      ![](./doc/demo_3dgs_oxford_keble.gif)
+
+      Full flythrough video: [doc/demo_3dgs_oxford_keble.mp4](./doc/demo_3dgs_oxford_keble.mp4)
+
+    - `Bodleian Library 02` (8.3 min / 8,851 m² historic streets, 2.44M Gaussians, >82% tourist frames cleanly removed, Novel FG-PSNR **26.72 dB**):
+
+      ![](./doc/demo_3dgs_oxford_bodleian.gif)
+
+      Full flythrough video: [doc/demo_3dgs_oxford_bodleian.mp4](./doc/demo_3dgs_oxford_bodleian.mp4)
+
 - **Zero-Download Remote GPU 3DGS Interactive Web Viewer** (`scripts/gs3d_remote_viewer.py`):
 
   ![](./doc/demo_3dgs_web_viewer_live.png)
@@ -222,6 +238,7 @@ This generates `bin/run_slam_offline` and `build/lightning/src/core/gs3d/libligh
 1. Choose or adapt a reference config in `config/`:
    - Street / campus (Livox + Pinhole): `config/default_fastlivo2_planar_gs.yaml`
    - Outdoor multi-sensor (Ouster / Velodyne + SAM3): `config/default_vbr_gs.yaml`, `config/default_s3e_campus_gs.yaml`, `config/default_uosm_campus_gs.yaml`
+   - Historic campus streets (Hesai QT64 + Alphasense fisheye + SAM3): `config/default_oxford_spires_gs.yaml`, `config/default_oxford_spires_mar2024_gs.yaml`
    - Quadruped robot fisheye (RoboSense 96-beam + KB4): `config/default_a_plus_gs_v2.yaml`
 2. Run offline SLAM + 3DGS reconstruction:
 
@@ -317,6 +334,7 @@ Original dataset addresses:
 - VBR dataset: https://www.rvp-group.net/slam-dataset.html
 - FAST-LIVO2 dataset (`CBD_Building_01`, `Retail_Street`, etc., 3DGS benchmark): https://github.com/hku-mars/FAST-LIVO2
 - S3E dataset (`S3E_Square_2`, etc., large-scale outdoor 3DGS benchmark): https://github.com/PengYu-Team/S3E
+- Oxford Spires dataset (`new-college-01`, `keble-college-03`, `observatory-quarter-02`, `bodleian-library-02`): https://dynamic.robots.ox.ac.uk/datasets/oxford-spires/
 
 ### Mapping Test
 
@@ -410,6 +428,17 @@ source /opt/ros/humble/setup.bash
   --input_bag <path/to/uosm_uf01d_ros2> \
   --config ./config/default_uosm_campus_gs.yaml \
   --output_dir ./results/repro_uosm_uf01d
+
+# 6) Oxford Spires (2024-05/07: default_oxford_spires_gs.yaml; 2024-03: default_oxford_spires_mar2024_gs.yaml)
+./bin/run_slam_offline \
+  --input_bag <path/to/2024-03-12-keble-college-03_ros2> \
+  --config ./config/default_oxford_spires_mar2024_gs.yaml \
+  --output_dir ./results/repro_oxford_keble_03
+
+./bin/run_slam_offline \
+  --input_bag <path/to/2024-05-20-bodleian-library-02_ros2> \
+  --config ./config/default_oxford_spires_gs.yaml \
+  --output_dir ./results/repro_oxford_bodleian_02
 ```
 
 To reproduce the **custom quadruped external high-precision trajectory + global map run (`1280×1024`)**:
@@ -450,9 +479,13 @@ python3 ./scripts/fuse_l2_imu_poses.py \
 | `VBR campus_train1_04` (Outdoor + SAM3) | `config/default_vbr_gs.yaml` | 666k | **FG 23.48 dB / 0.728 / 0.2057** | 0.760 m |
 | `UoSM-Campus UF-01-D` (Outdoor + SAM3) | `config/default_uosm_campus_gs.yaml` | 663k | **FG 29.18 dB / 0.658 / 0.3025** | 0.728 m |
 | `S3E_Square_2` (Large Outdoor + SAM3) | `config/default_s3e_campus_gs.yaml` | 2,620k | **FG 20.50 dB / 0.539 / 0.3185** | 1.120 m |
+| `Oxford Spires new-college-01` | `config/default_oxford_spires_gs.yaml` | 854k | **FG 28.74 dB / 0.807 / 0.1496** | — *(dep 0.058)* |
+| `Oxford Spires keble-college-03` | `config/default_oxford_spires_mar2024_gs.yaml` | 1,078k | **FG 28.73 dB / 0.833 / 0.1154** | — *(dep 0.036)* |
+| `Oxford Spires observatory-quarter-02` | `config/default_oxford_spires_mar2024_gs.yaml` | 1,320k | **FG 27.94 dB / 0.729 / 0.1749** | — *(dep 0.065)* |
+| `Oxford Spires bodleian-library-02` | `config/default_oxford_spires_gs.yaml` | 2,441k | **FG 26.72 dB / 0.772 / 0.1556** | — *(dep 0.055)* |
 | `A+ Community` (625 m Quadruped, 1280×1024) | `results/a_plus_l2hf_1280_20261211.yaml` | 2,465k | **FG 19.19 dB** (`@640` **19.89 dB**) / 0.386 / 0.4352 | — |
 
-See the evaluation reports under `results/` (e.g., [results/p1_23_eval_20261210_report.md](./results/p1_23_eval_20261210_report.md), [results/a_plus_p0p1_20261210_report.md](./results/a_plus_p0p1_20261210_report.md)) for detailed ablations and per-frame breakdowns.
+See the evaluation reports under `results/` (e.g., [results/p1_23_eval_20261210_report.md](./results/p1_23_eval_20261210_report.md), [results/oxford_spires_4seq_benchmark_20261210.md](./results/oxford_spires_4seq_benchmark_20261210.md), [results/a_plus_p0p1_20261210_report.md](./results/a_plus_p0p1_20261210_report.md)) for detailed ablations and per-frame breakdowns.
 
 ### Debugging on Your Own Device
 
@@ -530,6 +563,7 @@ items include:
 - VBR (`campus_train1_04`): pass (Outdoor + ground `PlanarAtlas` + SAM3, Novel FG 23.48 dB)
 - S3E (`S3E_Square_2`): pass (Large-scale outdoor + dynamic filter + SAM3, Depth MAE 1.120 m)
 - UoSM-Campus (`UF-01-D`): pass (Novel FG 29.18 dB)
+- Oxford Spires (`new-college-01`, `keble-college-03`, `observatory-quarter-02`, `bodleian-library-02`): pass (4-seq mean Novel FG **28.03 dB** / LPIPS **0.1489**)
 - Quadruped `A+ Community` (625 m dual-loop): pass (both standard LIO and 100 Hz external fused poses + `1280×1024`)
 
 ## Miscellaneous
