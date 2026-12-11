@@ -284,6 +284,8 @@ Web 页面界面示例（浏览器访问 `http://localhost:8088`）：
 - NCLT 数据集：http://robots.engin.umich.edu/nclt/
 - UrbanLoco 数据集： https://github.com/weisongwen/UrbanLoco
 - VBR 数据集：https://www.rvp-group.net/slam-dataset.html
+- FAST-LIVO2 数据集（`CBD_Building_01` / `Retail_Street` 等，3DGS 基准）：https://github.com/hku-mars/FAST-LIVO2
+- S3E 数据集（`S3E_Square_2` 等，室外大场景 3DGS 基准）：https://github.com/PengYu-Team/S3E
 
 ### 建图测试
 
@@ -315,6 +317,111 @@ Web 页面界面示例（浏览器访问 `http://localhost:8088`）：
 
 3. 接收定位结果
     - 定位程序输出与IMU同频的TF话题（50-100Hz）
+
+### 3DGS 重建测试与实验复现
+
+以下步骤用于在公开基准数据集（FAST-LIVO2、VBR、S3E、UoSM-Campus）或自采机器狗数据上完整复现离线 3DGS 重建实验与定量指标。
+
+#### 1. 准备数据与模型权重
+
+1. **数据集格式转换（若原始包为 ROS1 `.bag`）**
+   - 含 Livox 自定义消息（`livox_ros_driver/CustomMsg`）的 FAST-LIVO2 等 ROS1 数据包，请使用仓库内置转换脚本转为 ROS2 Humble `.db3`：
+     ```bash
+     pip install rosbags
+     python3 ./scripts/ros1_to_ros2_bag.py <input_ros1.bag> <output_ros2_bag_dir> --overwrite
+     ```
+2. **准备 PromptDA-Large TensorRT 深度补全引擎**
+   - 下载 PromptDA-Large 权重放于 `ckpt/promptda_vitl/model.ckpt`，导出 ONNX 并编译 TensorRT FP16 引擎：
+     ```bash
+     python3 ./ckpt/export_promptda_onnx.py
+     trtexec --onnx=ckpt/promptda_vitl_518_644.onnx \
+             --saveEngine=ckpt/promptda_vitl_518_644.engine \
+             --fp16
+     ```
+   - 确认所选 `config/*.yaml` 中的 `gs3d.promptda_engine_path` 指向本机 `ckpt/promptda_vitl_518_644.engine` 路径。
+3. **（可选）室外 SAM3 天空/动态掩码配置**
+   - 室外大场景配置（如 `default_vbr_gs.yaml`、`default_s3e_campus_gs.yaml`、`default_uosm_campus_gs.yaml`、`default_a_plus_gs_v2.yaml`）默认开启 `gs3d.use_sam3_masks: true`。
+   - 复现时需将 yaml 中的 `gs3d.sam3_python_bin` 与 `gs3d.sam3_weights_path` 修改为本机 SAM3 Python 环境与权重路径；若暂未部署 SAM3，可将 `gs3d.use_sam3_masks` 设为 `false` 直接跑通基础 3DGS 重建。
+
+#### 2. 复现各基准数据集重建实验
+
+先确保已按前文 `ENABLE_3DGS=ON` 编译生成 `./bin/run_slam_offline`，然后执行对应命令：
+
+```bash
+source /opt/ros/humble/setup.bash
+
+# 1) FAST-LIVO2 Retail_Street（混合 PlanarAtlas + 3DGS，含 4 级各向异性 Mip）
+./bin/run_slam_offline \
+  --input_bag <path/to/Retail_Street_ros2> \
+  --config ./config/default_fastlivo2_planar_gs.yaml \
+  --output_dir ./results/repro_retail_street_planar
+
+# 2) FAST-LIVO2 CBD_Building_01（纯 3DGS）
+./bin/run_slam_offline \
+  --input_bag <path/to/CBD_Building_01_ros2> \
+  --config ./config/default_fastlivo2_gs.yaml \
+  --output_dir ./results/repro_cbd_building_01
+
+# 3) VBR campus_train1_04（室外 Ouster + 地面 PlanarAtlas + SAM3）
+./bin/run_slam_offline \
+  --input_bag <path/to/vbr_campus_train1_04_ros2> \
+  --config ./config/default_vbr_gs.yaml \
+  --output_dir ./results/repro_vbr_campus
+
+# 4) S3E_Square_2（室外大场景 + 动态点云过滤 + SAM3）
+./bin/run_slam_offline \
+  --input_bag <path/to/s3e_square_2_ros2> \
+  --config ./config/default_s3e_campus_gs.yaml \
+  --output_dir ./results/repro_s3e_square2
+
+# 5) UoSM-Campus UF-01-D（室外园区）
+./bin/run_slam_offline \
+  --input_bag <path/to/uosm_uf01d_ros2> \
+  --config ./config/default_uosm_campus_gs.yaml \
+  --output_dir ./results/repro_uosm_uf01d
+```
+
+若复现**自采机器狗外部高精度轨迹 + 全局地图（如 A+ 小区 `1280×1024` 高清版）**：
+
+```bash
+# Step 1: 融合低频无漂移关键帧位姿 + 200 Hz IMU + 里程计为 100 Hz TUM 轨迹
+python3 ./scripts/fuse_l2_imu_poses.py \
+  --l2_poses_db3 <path/to/poses_0.db3> \
+  --sensor_bag_db3 <path/to/sensor_bag_0.db3> \
+  --calib_yaml <path/to/calibration_results.yaml> \
+  --output_tum ./results/repro_a_plus_poses_100hz.txt
+
+# Step 2: 外部轨迹 + map.pcd 直接驱动 1280×1024 + PlanarAtlas 离线 3DGS
+./bin/run_slam_offline \
+  --input_bag <path/to/a_plus_ros2_bag> \
+  --config ./results/a_plus_l2hf_1280_20261211.yaml \
+  --output_dir ./results/repro_a_plus_1280 \
+  --external_pose_file ./results/repro_a_plus_poses_100hz.txt \
+  --external_map_pcd <path/to/map.pcd> \
+  --external_max_pose_gap 0.2
+```
+
+#### 3. 评测指标核验与可视化检查
+
+- **自动定量评测**：离线训练结束后，程序按 `gs3d.select_every_k_frame` 自动划分 **Training View** 与 **In-Sequence Novel View**，并在终端日志及 `<output_dir>/gs3d/training_curve.csv` 中自动汇总：
+  - `Full PSNR`、`FG-PSNR`（排除天空掩码后的前景 PSNR）、`SSIM`、`LPIPS`；
+  - 8 帧代表视角相对 5 cm 全局 LiDAR 点云真值的渲染深度 `MAE / RMSE`（`gs3d/render_depth/`）。
+- **可视化与对比检查**：
+  - 查看 `<output_dir>/gs3d/stage2_vis/` 中的 6 联对比图与 `<output_dir>/gs3d/tour.mp4` 漫游视频；
+  - 或运行 `python3 ./scripts/gs3d_remote_viewer.py --data-dir ./results --scene <scene_name> --port 8088`，在浏览器中交互式漫游及逐帧对比 Ground Truth 与 3DGS 渲染图。
+
+#### 4. 参考复现基准结果（P0 + P1 完整版）
+
+| 数据集 / 场景 | 复现配置文件 | 最终高斯数 | **Novel PSNR / SSIM / LPIPS** | 8 帧深度 MAE (vs 5 cm LiDAR) |
+| :--- | :--- | :---: | :---: | :---: |
+| `FAST-LIVO2 CBD_Building_01` | `config/default_fastlivo2_gs.yaml` | 1,443k | **27.58 dB / 0.909 / 0.0380** | 0.390 m |
+| `FAST-LIVO2 Retail_Street` (Planar-Hybrid) | `config/default_fastlivo2_planar_gs.yaml` | 1,251k | **25.26 dB / 0.786 / 0.0736** | **0.139 m** |
+| `VBR campus_train1_04` (室外+SAM3) | `config/default_vbr_gs.yaml` | 666k | **FG 23.48 dB / 0.728 / 0.2057** | 0.760 m |
+| `UoSM-Campus UF-01-D` (室外+SAM3) | `config/default_uosm_campus_gs.yaml` | 663k | **FG 29.18 dB / 0.658 / 0.3025** | 0.728 m |
+| `S3E_Square_2` (室外大场景+SAM3) | `config/default_s3e_campus_gs.yaml` | 2,620k | **FG 20.50 dB / 0.539 / 0.3185** | 1.120 m |
+| `A+小区` (自采 625 m 机器狗, 1280×1024) | `results/a_plus_l2hf_1280_20261211.yaml` | 2,465k | **FG 19.19 dB** (`@640` **19.89 dB**) / 0.386 / 0.4352 | — |
+
+详细实验记录与消融分析见 `results/` 目录下的评测报告（如 [results/p1_23_eval_20261210_report.md](./results/p1_23_eval_20261210_report.md)、[results/a_plus_p0p1_20261210_report.md](./results/a_plus_p0p1_20261210_report.md)）。
 
 ### 在您自己的设备上调试
 
@@ -378,6 +485,14 @@ repo在这里：https://github.com/DeepRoboticsLab/lightning-lm-deep-robotics
     - road1 同上 pass
 
 2. 定位
+
+3. 3DGS 重建
+
+- FAST-LIVO2 (`CBD_Building_01` / `Retail_Street`): pass（Novel 27.58 / 25.26 dB，深度 MAE 0.139 m）
+- VBR (`campus_train1_04`): pass（室外 + 地面 `PlanarAtlas` + SAM3，Novel FG 23.48 dB）
+- S3E (`S3E_Square_2`): pass（室外大场景 + 动态点过滤 + SAM3，深度 MAE 1.120 m）
+- UoSM-Campus (`UF-01-D`): pass（Novel FG 29.18 dB）
+- 自采机器狗 `A+小区` (625 m 双闭环): pass（支持标准 LIO 与 100 Hz 外部融合位姿 + `1280×1024` 两种模式）
 
 ## 其他
 
