@@ -6,6 +6,13 @@
 **data
 **/.vscode/
 bin
+ckpt/
+*.engine
+*.onnx
+*.pth
+*.pt
+__pycache__/
+*.pyc
 
 **cmake-build-debug**
 **cmake-build-release**

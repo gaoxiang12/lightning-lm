@@ -1,0 +1,221 @@
+# Lightning-LM + 3DGS configuration for FAST-LIVO2 dataset (CBD_Building_01 / Retail_Street)
+common:
+  dataset: "fastlivo2"
+  lidar_topic: "points_raw"
+  livox_lidar_topic: "/livox/lidar"
+  imu_topic: "/livox/imu"
+  image_topic: "/left_camera/image"
+  image_compressed: false
+
+# AA-FasterLIO 参数（适配 Livox AVIA）
+fasterlio:
+  lidar_type: 1                # 1 for Livox
+  scan_line: 6
+  blind: 0.5
+  time_scale: 1e-3
+
+  skip_lidar_num: 0
+  point_filter_num: 2
+  max_iteration: 4
+  filter_size_scan: 0.25
+  filter_size_map: 0.25
+
+  ivox_grid_resolution: 0.3
+  ivox_nearby_type: 18
+  esti_plane_threshold: 0.1
+
+  use_aa: false
+
+  acc_cov: 0.1
+  gyr_cov: 0.1
+  b_acc_cov: 0.0001
+  b_gyr_cov: 0.0001
+  extrinsic_est_en: false
+  extrinsic_T: [ 0.04165, 0.02326, -0.0284 ]
+  extrinsic_R: [ 1, 0, 0,
+                 0, 1, 0,
+                 0, 0, 1 ]
+  keep_first_imu_estimation: false
+  kf_dis_th: 0.5
+  kf_angle_th: 5.0
+
+  enable_icp_part: false
+  plane_icp_weight: 200.0
+  min_pts: 300
+  imu_filter: false
+  proj_kfs: false
+
+g2p5:
+  esti_floor: false
+  lidar_height: 0.0
+  floor_height: -1.2
+  min_th_floor: 0.50
+  max_th_floor: 1.0
+  grid_map_resolution: 0.2
+
+system:
+  with_loop_closing: true
+  with_ui: false
+  with_2dui: false
+  with_g2p5: true
+  with_3dgs: true
+  step_on_kf: false
+
+  enable_lidar_loc_skip: false
+  enable_lidar_loc_rviz: false
+  enable_lidar_odom_skip: false
+  evaluation: false
+  lidar_loc_skip_num: 4
+  lidar_odom_skip_num: 2
+  map_path: ./data/fastlivo2_gs/
+  pub_tf: true
+
+loop_closing:
+  loop_kf_gap: 20
+  min_id_interval: 20
+  closest_id_th: 50
+  max_range: 20.0
+  ndt_score_th: 2.0
+  with_height: false
+
+roi:
+  height_max: 50.0
+  height_min: -50.0
+  range_max: 70.0
+  range_min: 0.5
+
+ui:
+  car_length: 1.0
+  car_width: 0.8
+  car_height: 1.0
+  scans: 1
+
+### 3D Gaussian Splatting 配置 =========================================================
+gs3d:
+  camera:
+    width: 640
+    height: 512
+    fx: 646.78472
+    fy: 646.65775
+    cx: 313.456795
+    cy: 261.399612
+    d0: -0.076160
+    d1: 0.123001
+    d2: -0.00113
+    d3: 0.000251
+    d4: 0.0
+    # Camera-to-IMU extrinsic (p_imu = R * p_cam + t)
+    cam_to_imu_t: [ 0.0673699, 0.0412418, 0.0764217 ]
+    cam_to_imu_R: [  0.00610193, -0.00615449,  0.999962,
+                    -0.999863,    0.0153796,   0.00619598,
+                    -0.0154172,  -0.999863,   -0.0060598 ]
+    img_time_offset: 0.1
+    undistort_image: true
+
+  depth_window_scans: 5
+  lidar_skip: 10
+  min_depth: 0.1
+  start_delay: 1.0
+
+  select_every_k_frame: 5
+  depth_completion: true
+  patch_size: 10
+  max_depth: 20.0
+  engine_path: /home/gaoxiang/data/Code/Gaussian-LIC/ckpt/spnet_512_640.engine
+  promptda_engine_path: /home/gaoxiang/data/Code/Gaussian-LIC/ckpt/promptda_vitl_518_644.engine
+  lpips_path: /home/gaoxiang/data/Code/Gaussian-LIC/src/core/gs3d/lpips
+  evaluate_on_save: true
+  save_render_images: true
+
+  sh_degree: 3
+  white_background: false
+  random_background: false
+  convert_SHs_python: false
+  compute_cov3D_python: false
+  lambda_erank: 0.0
+  scaling_scale: 1.0
+
+  max_iters: 100
+  position_lr: 0.0003
+  feature_lr: 0.0050
+  opacity_lr: 0.05
+  scaling_lr: 0.005
+  rotation_lr: 0.001
+  lambda_dssim: 0.2
+  optimize_depth: true
+  lambda_depth: 0.015
+  lambda_lidar_depth: 0.08
+  lambda_distortion: 0.005
+  lambda_freespace: 0.05
+  freespace_margin: 0.25
+  lambda_sh_reg: 0.002
+  lambda_free_opacity: 0.0005
+  use_mip_filter: true
+  mip_3d_filter_scale: 0.15
+  use_abs_grad: true
+  abs_grad_thresh: 0.00048
+  prune_single_view_free: true
+  blur_downweight: true
+  calib_prepass_views: 1500
+  ndt_completion_mv_check: true
+  iteration_decay: false
+
+  apply_exposure: true
+  exposure_lr: 0.002
+  use_bilateral_grid: true
+  bilagrid_x: 12
+  bilagrid_y: 8
+  bilagrid_w: 8
+  bilagrid_lr: 0.005
+  bilagrid_tv_weight: 0.05
+  bilagrid_temp_weight: 0.05
+  bilagrid_id_weight: 0.05
+  skybox_points_num: 0
+  skybox_radius: 1000
+
+  # 离线建图后紧耦合 0.5m NDT-Anchored 3DGS 参数（方案 A: PromptDA-Large + 鲁棒对齐）
+  offline_ndt_mode: true
+  stage1_only: false
+  save_stage1_vis: true
+  stage1_vis_num_frames: 8
+  ndt_voxel_size: 0.5
+  ndt_max_normal_bound: 0.04
+  ndt_occ_depth_tol: 0.20
+  ndt_max_depth: 60.0
+  ndt_planar_coarse_stride: 8
+  ndt_planar_fine_stride: 3
+  ndt_grad_threshold: 22.0
+  ndt_max_gs_per_planar: 64
+  ndt_max_pts_per_volumetric: 24
+  ndt_add_completion_free_gs: true
+  ndt_use_map_depth: true      # 使用离线 5cm 全局地图防穿墙投影深度作为 PromptDA 输入与几何参考
+  ndt_completion_max_depth: 35.0
+  offline_total_iters: 15000
+  offline_min_passes_per_view: 55.0   # 大场景自适应保底单图访问轮数（小场景自动沿用 offline_total_iters）
+  offline_max_total_iters: 150000     # 自适应总视角渲染次数安全上限
+  offline_batch_size: 2               # 多视角梯度累积 Batch 大小
+  offline_spatial_block_size: 35.0    # 空间分块边长（米）
+  offline_hard_view_ratio: 0.25       # 在线难例/轨迹稀疏/高纹理视角加权采样比例
+  offline_eval_interval: 0            # 0=自动输出训练曲线（training_curve.csv）
+  offline_max_gaussians: 0     # <= 0 表示无硬性上限，按场景复杂度和梯度自然增密收敛
+  refine_extrinsic: true
+  refine_cam_poses: true
+  extrinsic_lr: 0.0005
+  cam_pose_lr: 0.0002
+
+  # Hybrid Planar-NDT 可微贴图 + 非平面 3DGS 端到端联合训练参数
+  use_planar_atlas: true
+  planar_atlas_include_walls: true
+  planar_atlas_texel_size: 0.012
+  planar_atlas_max_rms: 0.045
+  planar_atlas_cull_thick: 0.06
+  planar_atlas_min_voxels: 12
+  planar_atlas_warm_epochs: 6
+  planar_atlas_auto_glass_punch: true
+  planar_atlas_glass_l1_thresh: 0.068
+  planar_atlas_lr: 0.012
+  planar_atlas_tv_weight: 0.008
+  planar_atlas_floater_reg: 0.006
+  planar_atlas_use_soft_alpha: true
+  planar_atlas_alpha_lr: 0.03
+  planar_atlas_alpha_bin_weight: 0.002

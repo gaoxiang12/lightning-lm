@@ -40,8 +40,11 @@ class ImuProcess {
 
     bool IsIMUInited() const { return imu_need_init_ == false; }
     void SetUseIMUFilter(bool b) { use_imu_filter_ = b; }
+    void SetAlignGravity(bool b) { align_gravity_ = b; }
 
     double GetMeanAccNorm() const { return mean_acc_.norm(); }
+    double GetAccScaleFactor() const { return acc_scale_factor_; }
+    const std::vector<Pose6D> &GetIMUPoses() const { return imu_pose_; }
 
     Eigen::Matrix<double, 12, 12> Q_;
     Vec3d cov_acc_;
@@ -76,6 +79,7 @@ class ImuProcess {
     bool imu_need_init_ = true;
 
     bool use_imu_filter_ = true;
+    bool align_gravity_ = false;
     IMUFilter filter_;
 };
 
@@ -156,7 +160,15 @@ inline void ImuProcess::IMUInit(const MeasureGroup &meas, ESKF &kf_state, int &N
 
     auto init_state = kf_state.GetX();
     init_state.timestamp_ = meas.imu_.back()->timestamp;
-    init_state.grav_ = -mean_acc_ / mean_acc_.norm() * G_m_s2;
+    if (align_gravity_ && mean_acc_.norm() > 1e-6) {
+        Vec3d acc_dir = mean_acc_.normalized();
+        Quatd q_init = Quatd::FromTwoVectors(acc_dir, Vec3d(0.0, 0.0, 1.0));
+        q_init.normalize();
+        init_state.rot_ = SO3(q_init);
+        init_state.grav_ = Vec3d(0.0, 0.0, -G_m_s2);
+    } else {
+        init_state.grav_ = -mean_acc_ / mean_acc_.norm() * G_m_s2;
+    }
     init_state.bg_ = mean_gyr_;
     kf_state.ChangeX(init_state);
 

@@ -82,6 +82,9 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
 
         bool use_imu_filter = yaml["fasterlio"]["imu_filter"].as<bool>();
         p_imu_->SetUseIMUFilter(use_imu_filter);
+        if (yaml["fasterlio"]["align_gravity"]) {
+            p_imu_->SetAlignGravity(yaml["fasterlio"]["align_gravity"].as<bool>());
+        }
         options_.proj_kfs_ = yaml["fasterlio"]["proj_kfs"].as<bool>();
 
     } catch (...) {
@@ -124,6 +127,16 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
 
     offset_t_lidar_fixed_ = math::VecFromArray<double>(extrinT_);
     offset_R_lidar_fixed_ = math::MatFromArray<double>(extrinR_);
+    {
+        Eigen::JacobiSVD<Mat3d> svd(offset_R_lidar_fixed_, Eigen::ComputeFullU | Eigen::ComputeFullV);
+        Mat3d R_ortho = svd.matrixU() * svd.matrixV().transpose();
+        if (R_ortho.determinant() < 0) {
+            Mat3d U = svd.matrixU();
+            U.col(2) *= -1.0;
+            R_ortho = U * svd.matrixV().transpose();
+        }
+        offset_R_lidar_fixed_ = R_ortho;
+    }
 
     p_imu_->SetExtrinsic(offset_t_lidar_fixed_, offset_R_lidar_fixed_);
     p_imu_->SetGyrCov(Vec3d(gyr_cov, gyr_cov, gyr_cov));
@@ -150,8 +163,9 @@ void LaserMapping::ProcessIMU(const lightning::IMUPtr &imu) {
     }
 
     if (p_imu_->IsIMUInited()) {
-        /// 更新最新imu状态
-        kf_imu_.Predict(timestamp - last_timestamp_imu_, p_imu_->Q_, imu->angular_velocity, imu->linear_acceleration);
+        /// 更新最新imu状态（与 UndistortPcl 保持一致的加速度量纲缩放）
+        kf_imu_.Predict(timestamp - last_timestamp_imu_, p_imu_->Q_, imu->angular_velocity,
+                        imu->linear_acceleration * p_imu_->GetAccScaleFactor());
 
         // LOG(INFO) << "newest wrt lidar: " << timestamp - kf_.GetX().timestamp_;
 
@@ -193,6 +207,8 @@ bool LaserMapping::Run() {
 
         first_lidar_time_ = measures_.lidar_end_time_;
         state_point_.timestamp_ = lidar_end_time_;
+        scan_imu_poses_.clear();
+        scan_imu_poses_.emplace_back(lidar_end_time_, state_point_.GetPose());
         flg_first_scan_ = false;
         return true;
     }
@@ -269,6 +285,31 @@ bool LaserMapping::Run() {
     state_point_ = kf_.GetX();
     state_point_.timestamp_ = measures_.lidar_end_time_;
 
+    // Build zero-sawtooth, endpoint-pinned 200Hz LIO-corrected IMU trajectory across [lidar_begin_time_, lidar_end_time_]
+    {
+        scan_imu_poses_.clear();
+        const double t0 = measures_.lidar_begin_time_;
+        const double t1 = measures_.lidar_end_time_;
+        const double span = std::max(1e-4, t1 - t0);
+        const SE3 T_pred_end = pred_state.GetPose();
+        const SE3 T_opt_end = state_point_.GetPose();
+        const Vec3d omega_corr = (T_pred_end.so3().inverse() * T_opt_end.so3()).log();
+        const Vec3d dt_world = T_opt_end.translation() - T_pred_end.translation();
+        const auto &imu_poses = p_imu_->GetIMUPoses();
+        scan_imu_poses_.reserve(imu_poses.size() + 1);
+        for (size_t k = 1; k < imu_poses.size(); ++k) {
+            const double tk = t0 + imu_poses[k].offset_time;
+            if (tk <= t0 + 1e-6 || tk >= t1 - 1e-5) continue;
+            const double alpha = std::clamp((tk - t0) / span, 0.0, 1.0);
+            Quatd q_k(imu_poses[k].rot);
+            q_k.normalize();
+            SO3 R_corr = SO3(q_k) * SO3::exp(alpha * omega_corr);
+            Vec3d p_corr = imu_poses[k].pos + alpha * dt_world;
+            scan_imu_poses_.emplace_back(tk, SE3(R_corr, p_corr));
+        }
+        scan_imu_poses_.emplace_back(t1, T_opt_end);
+    }
+
     const double delta_translation = (pred_state.pos_ - state_point_.pos_).norm();
     const double delta_rotation_deg = (pred_state.rot_.inverse() * state_point_.rot_).log().norm() * 180.0 / M_PI;
     const double delta_velocity = (pred_state.vel_ - state_point_.vel_).norm();
@@ -311,9 +352,10 @@ bool LaserMapping::Run() {
     kf_imu_ = kf_;
     if (!measures_.imu_.empty()) {
         double t = measures_.imu_.back()->timestamp;
+        const double acc_scale = p_imu_->GetAccScaleFactor();
         for (auto &imu : imu_buffer_) {
             double dt = imu->timestamp - t;
-            kf_imu_.Predict(dt, p_imu_->Q_, imu->angular_velocity, imu->linear_acceleration);
+            kf_imu_.Predict(dt, p_imu_->Q_, imu->angular_velocity, imu->linear_acceleration * acc_scale);
             t = imu->timestamp;
         }
     }
@@ -362,7 +404,17 @@ void LaserMapping::ProjectKFs(CloudPtr cloud, int size_limit) {
 }
 
 void LaserMapping::MakeKF() {
-    Keyframe::Ptr kf = std::make_shared<Keyframe>(kf_id_++, scan_undistort_, state_point_);
+    CloudPtr kf_cloud = scan_undistort_;
+    const bool has_extrinsic =
+        (offset_R_lidar_fixed_ - Mat3d::Identity()).norm() > 1e-6 || offset_t_lidar_fixed_.norm() > 1e-6;
+    if (has_extrinsic && scan_undistort_ && !scan_undistort_->empty()) {
+        kf_cloud.reset(new PointCloudType());
+        Mat4f T_il = Mat4f::Identity();
+        T_il.block<3, 3>(0, 0) = offset_R_lidar_fixed_.cast<float>();
+        T_il.block<3, 1>(0, 3) = offset_t_lidar_fixed_.cast<float>();
+        pcl::transformPointCloud(*scan_undistort_, *kf_cloud, T_il);
+    }
+    Keyframe::Ptr kf = std::make_shared<Keyframe>(kf_id_++, kf_cloud, state_point_);
 
     if (last_kf_) {
         /// opt pose 用之前的递推
@@ -426,6 +478,21 @@ void LaserMapping::ProcessPointCloud2(const sensor_msgs::msg::PointCloud2::Share
             CloudPtr cloud(new PointCloudType());
             preprocess_->Process(msg, cloud);
 
+            // 兼容 scan-end 打标的 PointCloud2（如 Velodyne 驱动单点偏移为负值 [-100ms, 0ms]）：
+            // 将最小负偏移平摊回 scan 起始时刻，避免 lidar_end_time_ 错位 100ms
+            if (!cloud->points.empty()) {
+                float min_t_ms = cloud->points.front().time;
+                for (const auto &pt : cloud->points) {
+                    if (pt.time < min_t_ms) min_t_ms = pt.time;
+                }
+                if (min_t_ms < -1e-3f) {
+                    for (auto &pt : cloud->points) {
+                        pt.time -= min_t_ms;
+                    }
+                    timestamp += static_cast<double>(min_t_ms) * 1e-3;
+                }
+            }
+
             lidar_buffer_.push_back(cloud);
             time_buffer_.push_back(timestamp);
             last_timestamp_lidar_ = timestamp;
@@ -449,6 +516,21 @@ void LaserMapping::ProcessPointCloud2(const livox_ros_driver2::msg::CustomMsg::S
 
             CloudPtr cloud(new PointCloudType());
             preprocess_->Process(msg, cloud);
+
+            // 兼容 scan-end 打标的 PointCloud2（如 Velodyne 驱动单点偏移为负值 [-100ms, 0ms]）：
+            // 将最小负偏移平摊回 scan 起始时刻，避免 lidar_end_time_ 错位 100ms
+            if (!cloud->points.empty()) {
+                float min_t_ms = cloud->points.front().time;
+                for (const auto &pt : cloud->points) {
+                    if (pt.time < min_t_ms) min_t_ms = pt.time;
+                }
+                if (min_t_ms < -1e-3f) {
+                    for (auto &pt : cloud->points) {
+                        pt.time -= min_t_ms;
+                    }
+                    timestamp += static_cast<double>(min_t_ms) * 1e-3;
+                }
+            }
 
             lidar_buffer_.push_back(cloud);
             time_buffer_.push_back(timestamp);

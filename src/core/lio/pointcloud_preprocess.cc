@@ -108,7 +108,7 @@ void PointCloudPreprocess::Oust64Handler(const sensor_msgs::msg::PointCloud2::Sh
         double range = pl_orig.points[i].x * pl_orig.points[i].x + pl_orig.points[i].y * pl_orig.points[i].y +
                        pl_orig.points[i].z * pl_orig.points[i].z;
 
-        if (range < (blind_ * blind_)) {
+        if (!std::isfinite(range) || range < (blind_ * blind_)) {
             continue;
         }
 
@@ -153,7 +153,7 @@ void PointCloudPreprocess::RoboSenseHandler(const sensor_msgs::msg::PointCloud2:
         double range = pl_orig.points[i].x * pl_orig.points[i].x + pl_orig.points[i].y * pl_orig.points[i].y +
                        pl_orig.points[i].z * pl_orig.points[i].z;
 
-        if (range < (blind_ * blind_)) {
+        if (!std::isfinite(range) || range < (blind_ * blind_)) {
             continue;
         }
 
@@ -194,7 +194,16 @@ void PointCloudPreprocess::VelodyneHandler(const sensor_msgs::msg::PointCloud2::
     std::vector<float> time_last(num_scans_, 0.0);  // last offset time
     /*****************************************************************/
 
-    if (pl_orig.points[plsize - 1].time > 0) {
+    float min_raw_t = std::numeric_limits<float>::max();
+    float max_raw_t = std::numeric_limits<float>::lowest();
+    for (int i = 0; i < plsize; i++) {
+        const float t = pl_orig.points[i].time;
+        if (std::isfinite(t)) {
+            if (t < min_raw_t) min_raw_t = t;
+            if (t > max_raw_t) max_raw_t = t;
+        }
+    }
+    if (plsize > 0 && (max_raw_t - min_raw_t) > 1e-6f) {
         given_offset_time_ = true;
     } else {
         given_offset_time_ = false;
@@ -215,6 +224,9 @@ void PointCloudPreprocess::VelodyneHandler(const sensor_msgs::msg::PointCloud2::
         added_pt.x = pl_orig.points[i].x;
         added_pt.y = pl_orig.points[i].y;
         added_pt.z = pl_orig.points[i].z;
+        if (!std::isfinite(added_pt.x) || !std::isfinite(added_pt.y) || !std::isfinite(added_pt.z)) {
+            continue;
+        }
         added_pt.intensity = pl_orig.points[i].intensity;
         added_pt.time = pl_orig.points[i].time * time_scale_;  // curvature unit: ms
 
