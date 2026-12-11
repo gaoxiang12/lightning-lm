@@ -485,7 +485,29 @@ python3 ./scripts/fuse_l2_imu_poses.py \
 | `Oxford Spires bodleian-library-02` | `config/default_oxford_spires_gs.yaml` | 2,441k | **FG 26.72 dB / 0.772 / 0.1556** | — *(dep 0.055)* |
 | `A+ Community` (625 m Quadruped, 1280×1024) | `results/a_plus_l2hf_1280_20261211.yaml` | 2,465k | **FG 19.19 dB** (`@640` **19.89 dB**) / 0.386 / 0.4352 | — |
 
-See the evaluation reports under `results/` (e.g., [results/p1_23_eval_20261210_report.md](./results/p1_23_eval_20261210_report.md), [results/oxford_spires_4seq_benchmark_20261210.md](./results/oxford_spires_4seq_benchmark_20261210.md), [results/a_plus_p0p1_20261210_report.md](./results/a_plus_p0p1_20261210_report.md)) for detailed ablations and per-frame breakdowns.
+See the evaluation reports under `results/` (e.g., [results/benchmark_comparison_20261208.md](./results/benchmark_comparison_20261208.md), [results/p1_23_eval_20261210_report.md](./results/p1_23_eval_20261210_report.md), [results/oxford_spires_4seq_benchmark_20261210.md](./results/oxford_spires_4seq_benchmark_20261210.md), [results/a_plus_p0p1_20261210_report.md](./results/a_plus_p0p1_20261210_report.md)) for detailed ablations and per-frame breakdowns.
+
+#### 5. Comparison Against Gaussian-LIC / Gaussian-LIC2 (FAST-LIVO2 In-Sequence Novel View)
+
+Baseline numbers below are quoted from the In-Sequence Novel View benchmark reported in [Gaussian-LIC2 (arXiv:2507.04004)](https://arxiv.org/abs/2507.04004) (online mode), compared alongside our offline NDT-Anchored 3DGS / `PlanarAtlas` hybrid pipeline:
+
+| Sequence (640×512) | Method | Mode | **Novel PSNR ↑** | **Novel SSIM ↑** | **Novel LPIPS ↓** | 8-Frame Depth MAE |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| `CBD_Building_01` | MonoGS | Online | 17.11 | 0.630 | 0.640 | — |
+| `CBD_Building_01` | Co-SLAM | Online | 18.16 | 0.508 | 0.644 | — |
+| `CBD_Building_01` | MM3DGS-SLAM | Online | 22.13 | 0.812 | 0.126 | — |
+| `CBD_Building_01` | Gaussian-LIC | Online | 25.16 | 0.851 | 0.104 | — |
+| `CBD_Building_01` | Gaussian-LIC2 | Online | 25.20 | 0.851 | 0.103 | — |
+| `CBD_Building_01` | **Lightning-LM 3DGS (Ours)** | Offline | **27.58** *(+2.38 dB)* | **0.909** *(+0.058)* | **0.0380** *(-63.1%)* | **0.390 m** |
+| `Retail_Street` | MonoGS | Online | 18.74 | 0.574 | 0.537 | — |
+| `Retail_Street` | Co-SLAM | Online | 17.32 | 0.375 | 0.669 | — |
+| `Retail_Street` | MM3DGS-SLAM | Online | 21.55 | 0.694 | 0.162 | — |
+| `Retail_Street` | Gaussian-LIC | Online | 24.15 | 0.770 | 0.128 | — |
+| `Retail_Street` | Gaussian-LIC2 | Online | 24.37 | 0.775 | 0.121 | — |
+| `Retail_Street` | **Lightning-LM 3DGS (Ours, Pure)** | Offline | **25.29** *(+0.92 dB)* | **0.790** *(+0.015)* | **0.0672** *(-44.5%)* | 0.146 m |
+| `Retail_Street` | **Lightning-LM 3DGS (Ours, Planar-Hybrid)** | Offline | **25.26** *(+0.89 dB)* | **0.786** *(+0.011)* | **0.0736** *(-39.2%)* | **0.139 m** |
+
+> Note: Deltas in parentheses are computed relative to **Gaussian-LIC2**. Compared with our Pure 3DGS variant, `Planar-Hybrid` further reduces Gaussian count by **18.8%** (1.54M → 1.25M) while improving 8-frame depth MAE to `0.139 m`.
 
 ### Debugging on Your Own Device
 
@@ -574,6 +596,11 @@ items include:
    Convert: ```rosbags-convert --src [your_ROS1_bag_file.bag] --dst [output_ROS2_bag_directory]```
 
 ---
+
+## Acknowledgements
+
+- Special thanks to **[Gaussian-LIC](https://github.com/APRIL-ZJU/Gaussian-LIC)** and **[Gaussian-LIC2](https://arxiv.org/abs/2507.04004)** (APRIL Lab, Zhejiang University): our tightly-coupled 3DGS architecture, C++/LibTorch/CUDA rasterization pipeline, depth completion design, and public benchmark evaluation protocol are deeply inspired by and build upon their open-source work.
+- We also thank [3D Gaussian Splatting](https://github.com/graphdeco-inria/gaussian-splatting), [PromptDA](https://github.com/DepthAnything/PromptDA), [FAST-LIVO2](https://github.com/hku-mars/FAST-LIVO2), [Oxford Spires](https://dynamic.robots.ox.ac.uk/datasets/oxford-spires/), [VBR](https://www.rvp-group.net/slam-dataset.html), and [S3E](https://github.com/PengYu-Team/S3E) for their open-source tools and public datasets.
 
 ## Star History
 

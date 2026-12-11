@@ -454,7 +454,29 @@ python3 ./scripts/fuse_l2_imu_poses.py \
 | `Oxford Spires bodleian-library-02` | `config/default_oxford_spires_gs.yaml` | 2,441k | **FG 26.72 dB / 0.772 / 0.1556** | — *(dep 0.055)* |
 | `A+小区` (自采 625 m 机器狗, 1280×1024) | `results/a_plus_l2hf_1280_20261211.yaml` | 2,465k | **FG 19.19 dB** (`@640` **19.89 dB**) / 0.386 / 0.4352 | — |
 
-详细实验记录与消融分析见 `results/` 目录下的评测报告（如 [results/p1_23_eval_20261210_report.md](./results/p1_23_eval_20261210_report.md)、[results/oxford_spires_4seq_benchmark_20261210.md](./results/oxford_spires_4seq_benchmark_20261210.md)、[results/a_plus_p0p1_20261210_report.md](./results/a_plus_p0p1_20261210_report.md)）。
+详细实验记录与消融分析见 `results/` 目录下的评测报告（如 [results/benchmark_comparison_20261208.md](./results/benchmark_comparison_20261208.md)、[results/p1_23_eval_20261210_report.md](./results/p1_23_eval_20261210_report.md)、[results/oxford_spires_4seq_benchmark_20261210.md](./results/oxford_spires_4seq_benchmark_20261210.md)、[results/a_plus_p0p1_20261210_report.md](./results/a_plus_p0p1_20261210_report.md)）。
+
+#### 5. 与 Gaussian-LIC / Gaussian-LIC2 基线横向对比（FAST-LIVO2 In-Sequence Novel View）
+
+以下对比表中，各基线方法数值引自 [Gaussian-LIC2 (arXiv:2507.04004)](https://arxiv.org/abs/2507.04004) 公布的 In-Sequence Novel View 评测结果（在线模式），Lightning-LM 3DGS 为本仓库离线 NDT-Anchored 3DGS / `PlanarAtlas` 混合模式实测结果：
+
+| 场景（640×512） | 方法 | 模式 | **Novel PSNR ↑** | **Novel SSIM ↑** | **Novel LPIPS ↓** | 8 帧深度 MAE |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| `CBD_Building_01` | MonoGS | 在线 | 17.11 | 0.630 | 0.640 | — |
+| `CBD_Building_01` | Co-SLAM | 在线 | 18.16 | 0.508 | 0.644 | — |
+| `CBD_Building_01` | MM3DGS-SLAM | 在线 | 22.13 | 0.812 | 0.126 | — |
+| `CBD_Building_01` | Gaussian-LIC | 在线 | 25.16 | 0.851 | 0.104 | — |
+| `CBD_Building_01` | Gaussian-LIC2 | 在线 | 25.20 | 0.851 | 0.103 | — |
+| `CBD_Building_01` | **Lightning-LM 3DGS (Ours)** | 离线 | **27.58** *(+2.38 dB)* | **0.909** *(+0.058)* | **0.0380** *(-63.1%)* | **0.390 m** |
+| `Retail_Street` | MonoGS | 在线 | 18.74 | 0.574 | 0.537 | — |
+| `Retail_Street` | Co-SLAM | 在线 | 17.32 | 0.375 | 0.669 | — |
+| `Retail_Street` | MM3DGS-SLAM | 在线 | 21.55 | 0.694 | 0.162 | — |
+| `Retail_Street` | Gaussian-LIC | 在线 | 24.15 | 0.770 | 0.128 | — |
+| `Retail_Street` | Gaussian-LIC2 | 在线 | 24.37 | 0.775 | 0.121 | — |
+| `Retail_Street` | **Lightning-LM 3DGS (Ours, Pure)** | 离线 | **25.29** *(+0.92 dB)* | **0.790** *(+0.015)* | **0.0672** *(-44.5%)* | 0.146 m |
+| `Retail_Street` | **Lightning-LM 3DGS (Ours, Planar-Hybrid)** | 离线 | **25.26** *(+0.89 dB)* | **0.786** *(+0.011)* | **0.0736** *(-39.2%)* | **0.139 m** |
+
+> 注：括号内增减幅均相对 **Gaussian-LIC2** 论文指标计算；`Planar-Hybrid` 相比纯 3DGS 进一步减少 **18.8%** 高斯数量（1.54M → 1.25M）并将 8 帧深度 MAE 降至 `0.139 m`。
 
 ### 在您自己的设备上调试
 
@@ -534,6 +556,11 @@ repo在这里：https://github.com/DeepRoboticsLab/lightning-lm-deep-robotics
    安装 ``` pip install -i https://pypi.tuna.tsinghua.edu.cn/simple rosbags```
 
    转换: ```rosbags-convert --src [你的ROS1_bag文件.bag] --dst [输出ROS2bag目录]```
+
+## 致谢
+
+- 特别感谢浙江大学 APRIL 实验室开源与发表的 **[Gaussian-LIC](https://github.com/APRIL-ZJU/Gaussian-LIC)** 与 **[Gaussian-LIC2](https://arxiv.org/abs/2507.04004)**：本项目的 3DGS 紧耦合架构设计、C++/LibTorch/CUDA 高斯光栅化实现、深度补全思路以及公开数据集评测口径均深受 Gaussian-LIC / Gaussian-LIC2 启发并参考了其开源代码与基准设置。
+- 同时感谢 [3D Gaussian Splatting](https://github.com/graphdeco-inria/gaussian-splatting)、[PromptDA](https://github.com/DepthAnything/PromptDA)、[FAST-LIVO2](https://github.com/hku-mars/FAST-LIVO2)、[Oxford Spires](https://dynamic.robots.ox.ac.uk/datasets/oxford-spires/)、[VBR](https://www.rvp-group.net/slam-dataset.html) 与 [S3E](https://github.com/PengYu-Team/S3E) 等优秀开源项目与公开数据集。
 
 ## Star History
 
