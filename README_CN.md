@@ -113,6 +113,10 @@ Lightning-LM特性：
 
     完整漫游视频：[doc/demo_3dgs_retail_street.mp4](./doc/demo_3dgs_retail_street.mp4)
 
+- **3DGS 零下载远程 GPU 交互式 Web 查看器**（`scripts/gs3d_remote_viewer.py`）：
+
+  ![](./doc/demo_3dgs_web_viewer_live.png)
+
 ## 编译
 
 ### 环境
@@ -240,6 +244,19 @@ python3 ./scripts/gs3d_remote_viewer.py \
   --scene my_3dgs_scene \
   --port 8088
 ```
+
+Web 页面界面示例（浏览器访问 `http://localhost:8088`）：
+- **3D 实时交互漫游**（支持自由飞行 / 沿轨迹漫游、3D 轨迹与激光点云叠加、BEV 鸟瞰小地图跳转、一键导出 720p MP4）：
+
+  ![](./doc/demo_3dgs_web_viewer_live.png)
+
+- **多渲染模式实时切换**（如 `分屏 RGB | 深度`、Metric 深度、仅 `PlanarAtlas`、仅 3DGS、全息赛博深度线框）：
+
+  ![](./doc/demo_3dgs_web_viewer_split.png)
+
+- **对比图与轨迹逐帧回放**（Ground Truth vs 3DGS Render 逐帧对比及 Stage-2 诊断图集）：
+
+  ![](./doc/demo_3dgs_web_viewer_gallery.png)
 
 ### 5. 常用 `gs3d` 配置项速查
 

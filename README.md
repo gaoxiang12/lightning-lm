@@ -141,6 +141,10 @@ Features of Lightning-LM:
 
     Full flythrough video: [doc/demo_3dgs_retail_street.mp4](./doc/demo_3dgs_retail_street.mp4)
 
+- **Zero-Download Remote GPU 3DGS Interactive Web Viewer** (`scripts/gs3d_remote_viewer.py`):
+
+  ![](./doc/demo_3dgs_web_viewer_live.png)
+
 ## Build
 
 ### Environment
@@ -270,6 +274,19 @@ python3 ./scripts/gs3d_remote_viewer.py \
   --scene my_3dgs_scene \
   --port 8088
 ```
+
+Web Viewer screenshots (open `http://localhost:8088` in browser):
+- **Live 3D Interactive Flythrough** (WASD free-fly / trajectory tour, 3D trajectory & LiDAR overlay, clickable BEV minimap, one-click 720p MP4 export):
+
+  ![](./doc/demo_3dgs_web_viewer_live.png)
+
+- **Real-Time Multi-Mode Rendering** (Split RGB | Depth, Metric Turbo Depth, PlanarAtlas-only, 3DGS-only, Holographic Cyber Depth wireframe):
+
+  ![](./doc/demo_3dgs_web_viewer_split.png)
+
+- **GT vs 3DGS Sequence Player & Diagnostics Gallery**:
+
+  ![](./doc/demo_3dgs_web_viewer_gallery.png)
 
 ### 5. Key `gs3d` Configuration Options
 
