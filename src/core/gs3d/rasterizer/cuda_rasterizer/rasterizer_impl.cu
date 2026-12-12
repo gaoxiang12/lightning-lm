@@ -79,7 +79,9 @@ __global__ void duplicateWithKeys(
 	if (__ballot_sync(WARP_MASK, active) == 0) { return; }
 
 	uint32_t off = (idx == 0) ? 0 : offsets[idx - 1];
-	const uint32_t offset_to = offsets[idx];
+	// Inactive lanes in the last warp borrow P - 1 for safe reads. Give them
+	// an empty write range so padding cannot erase the last Gaussian's keys.
+	const uint32_t offset_to = active ? offsets[idx] : off;
 
 	uint2 rect_min, rect_max;
 	getRect(points_xy[idx], radii[idx], rect_min, rect_max, grid);
