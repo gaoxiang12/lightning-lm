@@ -226,7 +226,8 @@ RasterizeGaussiansBackwardCUDA(
     torch::Tensor dL_dcolors_precomp = torch::zeros({P, NUM_CHAFFELS}, means3D.options());
     torch::Tensor dL_dconic = torch::zeros({P, 2, 2}, means3D.options());
     torch::Tensor dL_dopacities = torch::zeros({P, 1}, means3D.options());
-    torch::Tensor dL_ddepth = torch::zeros({P, 1}, means3D.options());
+    // One float4 per Gaussian for the depth plane slopes, clamp radius and center depth.
+    torch::Tensor dL_ddepth_plane = torch::zeros({P, 4}, means3D.options());
     torch::Tensor dL_dcov3Ds_precomp = torch::zeros({P, 6}, means3D.options());
     torch::Tensor dL_ddc = torch::zeros({P, 1, 3}, means3D.options());
     torch::Tensor dL_dsh = torch::zeros({P, M, 3}, means3D.options());
@@ -291,7 +292,7 @@ RasterizeGaussiansBackwardCUDA(
             dL_dsh.contiguous().data<float>(),
             dL_dscales.contiguous().data<float>(),
             dL_drotations.contiguous().data<float>(),
-            dL_ddepth.contiguous().data<float>(),
+            reinterpret_cast<float4*>(dL_ddepth_plane.data_ptr<float>()),
             lambda_erank,
             debug,
             use_mip_filter);
