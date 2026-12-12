@@ -561,7 +561,7 @@ void CudaRasterizer::Rasterizer::backward(
 	float* dL_dsh,
 	float* dL_dscale,
 	float* dL_drot,
-	float* dL_ddepth,
+	float4* dL_ddepth_plane,
 	const float lambda_erank,
 	bool debug,
 	bool use_mip_filter) 
@@ -615,7 +615,7 @@ void CudaRasterizer::Rasterizer::backward(
 		(float4*)dL_dconic,
 		dL_dopacity,
 		dL_dcolor,
-	    dL_ddepth), debug)
+		dL_ddepth_plane), debug)
 
 	const float* cov3D_ptr = (cov3D_precomp != nullptr) ? cov3D_precomp : geomState.cov3D;
 	CHECK_CUDA(BACKWARD::preprocess(P, D, M,
@@ -643,7 +643,7 @@ void CudaRasterizer::Rasterizer::backward(
 		dL_dopacity,
 		(glm::vec3*)dL_dmean3D,
 		dL_dcolor,
-		dL_ddepth,
+		dL_ddepth_plane,
 		dL_dcov3D,
 		dL_ddc,
 		dL_dsh,

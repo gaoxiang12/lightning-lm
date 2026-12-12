@@ -22,8 +22,6 @@
 #include <cooperative_groups/reduce.h>
 namespace cg = cooperative_groups;
 
-// #define DEPTH_GRAD
-
 __device__ void computeColorFromSH(int idx, int deg, int max_coeffs, const glm::vec3* means, glm::vec3 campos, const float* dc, const float* shs, const bool* clamped, const glm::vec3* dL_dcolor, glm::vec3* dL_dmeans, glm::vec3* dL_ddc, glm::vec3* dL_dshs)
 {
 	glm::vec3 pos = means[idx];
@@ -149,7 +147,7 @@ __global__ void computeCov2DCUDA(int P,
 	const float* view_matrix,
 	const float* dL_dconics,
 	float* dL_dopacity,
-	const float* dL_ddepth,
+	const float4* dL_ddepth_plane,
 	float3* dL_dmeans,
 	float* dL_dcov,
 	const bool use_mip_filter)
@@ -163,16 +161,6 @@ __global__ void computeCov2DCUDA(int P,
 	float3 dL_dconic = { dL_dconics[4 * idx], dL_dconics[4 * idx + 1], dL_dconics[4 * idx + 3] };
 	float3 t = transformPoint4x3(mean, view_matrix);
 	
-	// const float limx = 1.3f * tan_fovx;
-	// const float limy = 1.3f * tan_fovy;
-	// const float txtz = t.x / t.z;
-	// const float tytz = t.y / t.z;
-	// t.x = min(limx, max(-limx, txtz)) * t.z;
-	// t.y = min(limy, max(-limy, tytz)) * t.z;
-	
-	// const float x_grad_mul = txtz < -limx || txtz > limx ? 0 : 1;
-	// const float y_grad_mul = tytz < -limy || tytz > limy ? 0 : 1;
-
 	const float txtz = t.x / t.z;
 	const float tytz = t.y / t.z;
 	t.x = min(limx_pos, max(limx_neg, txtz)) * t.z;
@@ -184,7 +172,7 @@ __global__ void computeCov2DCUDA(int P,
 	glm::mat3 J = glm::mat3(
 		focal_x / t.z, 0.0f, -(focal_x * t.x) / (t.z * t.z),
 		0.0f, focal_y / t.z, -(focal_y * t.y) / (t.z * t.z),
-		0, 0, 0);
+		0, 0, 1.0f);
 
 	glm::mat3 W = glm::mat3(
 		view_matrix[0], view_matrix[4], view_matrix[8],
@@ -198,15 +186,12 @@ __global__ void computeCov2DCUDA(int P,
 		cov3D[1], cov3D[3], cov3D[4],
 		cov3D[2], cov3D[4], cov3D[5]);
 
-	glm::mat3 cov2D = glm::transpose(T) * Vrk * T;
-
-	const float a0 = cov2D[0][0];
-	const float b0 = cov2D[0][1];
-	const float c0 = cov2D[1][1];
+	const glm::mat3 joint_cov = glm::transpose(T) * Vrk * T;
+	const float a0 = joint_cov[0][0];
+	const float b0 = joint_cov[0][1];
+	const float c0 = joint_cov[1][1];
 	const float det_orig = fmaxf(a0 * c0 - b0 * b0, 0.0f);
-	float a = cov2D[0][0] += 0.3f;
-	float b = cov2D[0][1];
-	float c = cov2D[1][1] += 0.3f;
+	const float a = a0 + 0.3f, b = b0, c = c0 + 0.3f;
 
 	float denom = a * c - b * b;
 	float dL_da = 0, dL_db = 0, dL_dc = 0;
@@ -230,37 +215,53 @@ __global__ void computeCov2DCUDA(int P,
 				dL_db += coeff * (-2.0f * b0 * (a0 + c0 + 0.3f));
 			}
 		}
-
-		dL_dcov[6 * idx + 0] = (T[0][0] * T[0][0] * dL_da + T[0][0] * T[1][0] * dL_db + T[1][0] * T[1][0] * dL_dc);
-		dL_dcov[6 * idx + 3] = (T[0][1] * T[0][1] * dL_da + T[0][1] * T[1][1] * dL_db + T[1][1] * T[1][1] * dL_dc);
-		dL_dcov[6 * idx + 5] = (T[0][2] * T[0][2] * dL_da + T[0][2] * T[1][2] * dL_db + T[1][2] * T[1][2] * dL_dc);
-		dL_dcov[6 * idx + 1] = 2 * T[0][0] * T[0][1] * dL_da + (T[0][0] * T[1][1] + T[0][1] * T[1][0]) * dL_db + 2 * T[1][0] * T[1][1] * dL_dc;
-		dL_dcov[6 * idx + 2] = 2 * T[0][0] * T[0][2] * dL_da + (T[0][0] * T[1][2] + T[0][2] * T[1][0]) * dL_db + 2 * T[1][0] * T[1][2] * dL_dc;
-		dL_dcov[6 * idx + 4] = 2 * T[0][2] * T[0][1] * dL_da + (T[0][1] * T[1][2] + T[0][2] * T[1][1]) * dL_db + 2 * T[1][1] * T[1][2] * dL_dc;
-	}
-	else
-	{
-		for (int i = 0; i < 6; i++)
-			dL_dcov[6 * idx + i] = 0;
 	}
 
-	float dL_dT00 = 2 * (T[0][0] * Vrk[0][0] + T[0][1] * Vrk[0][1] + T[0][2] * Vrk[0][2]) * dL_da +
-		(T[1][0] * Vrk[0][0] + T[1][1] * Vrk[0][1] + T[1][2] * Vrk[0][2]) * dL_db;
-	float dL_dT01 = 2 * (T[0][0] * Vrk[1][0] + T[0][1] * Vrk[1][1] + T[0][2] * Vrk[1][2]) * dL_da +
-		(T[1][0] * Vrk[1][0] + T[1][1] * Vrk[1][1] + T[1][2] * Vrk[1][2]) * dL_db;
-	float dL_dT02 = 2 * (T[0][0] * Vrk[2][0] + T[0][1] * Vrk[2][1] + T[0][2] * Vrk[2][2]) * dL_da +
-		(T[1][0] * Vrk[2][0] + T[1][1] * Vrk[2][1] + T[1][2] * Vrk[2][2]) * dL_db;
-	float dL_dT10 = 2 * (T[1][0] * Vrk[0][0] + T[1][1] * Vrk[0][1] + T[1][2] * Vrk[0][2]) * dL_dc +
-		(T[0][0] * Vrk[0][0] + T[0][1] * Vrk[0][1] + T[0][2] * Vrk[0][2]) * dL_db;
-	float dL_dT11 = 2 * (T[1][0] * Vrk[1][0] + T[1][1] * Vrk[1][1] + T[1][2] * Vrk[1][2]) * dL_dc +
-		(T[0][0] * Vrk[1][0] + T[0][1] * Vrk[1][1] + T[0][2] * Vrk[1][2]) * dL_db;
-	float dL_dT12 = 2 * (T[1][0] * Vrk[2][0] + T[1][1] * Vrk[2][1] + T[1][2] * Vrk[2][2]) * dL_dc +
-		(T[0][0] * Vrk[2][0] + T[0][1] * Vrk[2][1] + T[0][2] * Vrk[2][2]) * dL_db;
+	// With C the blurred 2x2 covariance and k = (cov_xz, cov_yz),
+	// the depth slope solves C g = k. Its adjoint is u = C^-1 grad_g,
+	// giving grad_k = u and grad_C = -sym(u g^T).
+	const float4 plane_grad = dL_ddepth_plane[idx];
+	const float inv_det = denom > 0.f ? 1.f / denom : 0.f;
+	const float qxx = c * inv_det, qxy = -b * inv_det, qyy = a * inv_det;
+	const float gx = qxx * joint_cov[0][2] + qxy * joint_cov[1][2];
+	const float gy = qxy * joint_cov[0][2] + qyy * joint_cov[1][2];
+	const float ux = qxx * plane_grad.x + qxy * plane_grad.y;
+	const float uy = qxy * plane_grad.x + qyy * plane_grad.y;
+	dL_da -= ux * gx;
+	dL_db -= ux * gy + uy * gx;
+	dL_dc -= uy * gy;
 
-	float dL_dJ00 = W[0][0] * dL_dT00 + W[0][1] * dL_dT01 + W[0][2] * dL_dT02;
-	float dL_dJ02 = W[2][0] * dL_dT00 + W[2][1] * dL_dT01 + W[2][2] * dL_dT02;
-	float dL_dJ11 = W[1][0] * dL_dT10 + W[1][1] * dL_dT11 + W[1][2] * dL_dT12;
-	float dL_dJ12 = W[2][0] * dL_dT10 + W[2][1] * dL_dT11 + W[2][2] * dL_dT12;
+	// The active limit is either 2.5 sigma_z or 35% of center depth.
+	float dL_dzz = 0.f;
+	float dL_dzc = plane_grad.w;
+	if (plane_grad.z != 0.f) {
+		const float sigma_z = sqrtf(fmaxf(joint_cov[2][2], 0.f));
+		if (2.5f * sigma_z < 0.35f * fmaxf(t.z, 0.1f)) {
+			if (sigma_z > 0.f) dL_dzz = 1.25f * plane_grad.z / sigma_z;
+		} else if (t.z > 0.1f) {
+			dL_dzc += 0.35f * plane_grad.z;
+		}
+	}
+
+	// cov = T^T Sigma T, T = W J. Split each symmetric off-diagonal
+	// derivative equally between the two entries, then repack grad_Sigma.
+	const glm::mat3 grad_cov(
+		dL_da, 0.5f * dL_db, 0.5f * ux,
+		0.5f * dL_db, dL_dc, 0.5f * uy,
+		0.5f * ux, 0.5f * uy, dL_dzz);
+	const glm::mat3 T_grad = T * grad_cov;
+	const glm::mat3 grad_sigma = T_grad * glm::transpose(T);
+	float* packed = dL_dcov + 6 * idx;
+	packed[0] = grad_sigma[0][0];
+	packed[1] = grad_sigma[0][1] + grad_sigma[1][0];
+	packed[2] = grad_sigma[0][2] + grad_sigma[2][0];
+	packed[3] = grad_sigma[1][1];
+	packed[4] = grad_sigma[1][2] + grad_sigma[2][1];
+	packed[5] = grad_sigma[2][2];
+
+	const glm::mat3 grad_J = glm::transpose(W) * (2.f * (Vrk * T_grad));
+	const float dL_dJ00 = grad_J[0][0], dL_dJ02 = grad_J[0][2];
+	const float dL_dJ11 = grad_J[1][1], dL_dJ12 = grad_J[1][2];
 
 	float tz = 1.f / t.z;
 	float tz2 = tz * tz;
@@ -268,8 +269,10 @@ __global__ void computeCov2DCUDA(int P,
 
 	float dL_dtx = x_grad_mul * -focal_x * tz2 * dL_dJ02;
 	float dL_dty = y_grad_mul * -focal_y * tz2 * dL_dJ12;
-	float dL_dtz = -focal_x * tz2 * dL_dJ00 - focal_y * tz2 * dL_dJ11 + (2 * focal_x * t.x) * tz3 * dL_dJ02 + (2 * focal_y * t.y) * tz3 * dL_dJ12;
-	dL_dtz += dL_ddepth[idx];
+	// At the FOV limit the clamped x/z or y/z is constant.
+	float dL_dtz = dL_dzc - focal_x * tz2 * dL_dJ00 - focal_y * tz2 * dL_dJ11
+		+ (1.f + x_grad_mul) * focal_x * t.x * tz3 * dL_dJ02
+		+ (1.f + y_grad_mul) * focal_y * t.y * tz3 * dL_dJ12;
 
 	float3 dL_dmean = transformVec4x3Transpose({ dL_dtx, dL_dty, dL_dtz }, view_matrix);
 
@@ -313,9 +316,9 @@ __device__ void computeCov3D(int idx, const glm::vec3 scale, float mod, const gl
 	glm::mat3 dL_dMt = glm::transpose(dL_dM);
 
 	glm::vec3* dL_dscale = dL_dscales + idx;
-	dL_dscale->x = glm::dot(Rt[0], dL_dMt[0]);
-	dL_dscale->y = glm::dot(Rt[1], dL_dMt[1]);
-	dL_dscale->z = glm::dot(Rt[2], dL_dMt[2]);
+	dL_dscale->x = mod * glm::dot(Rt[0], dL_dMt[0]);
+	dL_dscale->y = mod * glm::dot(Rt[1], dL_dMt[1]);
+	dL_dscale->z = mod * glm::dot(Rt[2], dL_dMt[2]);
 
 	dL_dMt[0] *= s.x;
 	dL_dMt[1] *= s.y;
@@ -431,7 +434,7 @@ PerGaussianRenderCUDA(
 	float4* __restrict__ dL_dconic2D,
 	float* __restrict__ dL_dopacity,
 	float* __restrict__ dL_dcolors,
-    float* __restrict__ dL_ddepth) 
+	float4* __restrict__ dL_ddepth_plane)
 {
 	// global_bucket_idx = warp_idx
 	auto block = cg::this_thread_block();
@@ -488,7 +491,7 @@ PerGaussianRenderCUDA(
 	float Register_dL_dconic2D_w = 0.0f;
 	float Register_dL_dopacity = 0.0f;
 	float Register_dL_dcolors[C] = {0.0f};
-	float Register_dL_ddepth = 0.f;
+	float4 plane_grad = {0.f, 0.f, 0.f, 0.f};  // (g_zx, g_zy, max_dz, z_center)
 
 	// tile metadata
 	const uint32_t horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;
@@ -618,8 +621,9 @@ PerGaussianRenderCUDA(
 			}
 			const float raw_dL_ddist = (dL_dpix_dist != nullptr) ? dL_dpix_dist[pix_id] : 0.0f;
 			dL_dpix_dist_v = raw_dL_ddist;
+			// The forward pass clamps negative distortion to zero.
 			if (raw_dL_ddist != 0.0f && sampled_am != nullptr && sampled_adist != nullptr &&
-			    pixel_B_tot != nullptr && pixel_dist != nullptr) {
+			    pixel_B_tot != nullptr && pixel_dist != nullptr && pixel_dist[pix_id] > 0.0f) {
 				am = sampled_am[global_bucket_idx * BLOCK_SIZE + idx];
 				adist = sampled_adist[global_bucket_idx * BLOCK_SIZE + idx];
 				A_tot_p = alpha_sum;
@@ -657,7 +661,8 @@ PerGaussianRenderCUDA(
 			const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
 			if (power > 0.0f) continue;
 			const float G = exp(power);
-			const float alpha = min(0.99f, con_o.w * G);
+			const float raw_alpha = con_o.w * G;
+			const float alpha = min(0.99f, raw_alpha);
 			if (alpha < 1.0f / 255.0f) continue;
 
 			const float dchannel_dcolor = alpha * T;
@@ -672,15 +677,15 @@ PerGaussianRenderCUDA(
 				Register_dL_dcolors[ch] += dchannel_dcolor * dL_dchannel;
 				dL_dalpha += ((c[ch] * T) - alpha_inverse * (-ar[ch])) * dL_dchannel;
 			}
-			// Exact RaDe-GS ray-ellipsoid intersection depth matching forward.cu
+			// Match the per-pixel depth in forward.cu. Accumulate all uses of z_g
+			// before differentiating the floor and the two-sided depth clamp.
 			const float dz_raw = -(dg.x * d.x + dg.y * d.y);
 			const float dz = fminf(fmaxf(dz_raw, -dg.z), dg.z);
 			const float z_g = fmaxf(0.05f, depth + dz);
-			const float dz_g_dzc = (depth + dz > 0.05f) ? 1.0f : 0.0f;
 
 			ad += T * alpha * z_g;
 			const float &dL_dchannel = dL_dpixel_depth;
-			Register_dL_ddepth += dchannel_dcolor * dL_dchannel * dz_g_dzc;
+			float dL_dz_g = dchannel_dcolor * dL_dchannel;
 			dL_dalpha += ((z_g * T) - alpha_inverse * (-ad)) * dL_dchannel;
 			dL_dalpha -= alpha_inverse * dL_dT_term;
 
@@ -699,7 +704,7 @@ PerGaussianRenderCUDA(
 				dL_dalpha += dL_dpix_dist_v * (T * g_w - alpha_inverse * S_i);
 				const float dm_dz = 1.0f / (denom_z * denom_z);
 				const float dD_dm = 2.0f * dchannel_dcolor * (2.0f * A_prev + dchannel_dcolor - A_tot_p);
-				Register_dL_ddepth += dL_dpix_dist_v * dD_dm * dm_dz * dz_g_dzc;
+				dL_dz_g += dL_dpix_dist_v * dD_dm * dm_dz;
 				am = B_next;
 				adist = adist_next;
 			}
@@ -709,9 +714,18 @@ PerGaussianRenderCUDA(
 			}
 			T *= (1.0f - alpha);
 
+			// z_g = max(0.05, z_center + clamp(-g^T d, -h, h)), d = mean_px - pixel.
+			// A saturated offset sends its gradient to the active limit h.
+			const float dL_dz = (depth + dz > 0.05f) ? dL_dz_g : 0.f;
+			const bool clipped = fabsf(dz_raw) > dg.z;
+			const float dL_ddz_raw = clipped ? 0.f : dL_dz;
+			plane_grad.x -= dL_ddz_raw * d.x;
+			plane_grad.y -= dL_ddz_raw * d.y;
+			if (clipped) plane_grad.z += (dz_raw > 0.f) ? dL_dz : -dL_dz;
+			plane_grad.w += dL_dz;
 
-
-			// Helpful reusable temporary variables
+			// The alpha cap only stops the weight path.
+			if (raw_alpha >= 0.99f) dL_dalpha = 0.f;
 			const float dL_dG = con_o.w * dL_dalpha;
 			const float gdx = G * d.x;
 			const float gdy = G * d.y;
@@ -719,9 +733,9 @@ PerGaussianRenderCUDA(
 			const float dG_ddely = -gdy * con_o.z - gdx * con_o.y;
 
 			// accumulate the gradients
-			const float tmp_x = dL_dG * dG_ddelx * ddelx_dx;
+			const float tmp_x = (dL_dG * dG_ddelx - dL_ddz_raw * dg.x) * ddelx_dx;
 			Register_dL_dmean2D_x += tmp_x;
-			const float tmp_y = dL_dG * dG_ddely * ddely_dy;
+			const float tmp_y = (dL_dG * dG_ddely - dL_ddz_raw * dg.y) * ddely_dy;
 			Register_dL_dmean2D_y += tmp_y;
 			Register_dL_dmean2D_abs += hypotf(tmp_x, tmp_y);
 
@@ -745,7 +759,10 @@ PerGaussianRenderCUDA(
 		{
 			atomicAdd(&dL_dcolors[gaussian_idx * C + ch], Register_dL_dcolors[ch]);
 		}
-		atomicAdd(&dL_ddepth[gaussian_idx], Register_dL_ddepth);
+		if (plane_grad.x != 0.f) atomicAdd(&dL_ddepth_plane[gaussian_idx].x, plane_grad.x);
+		if (plane_grad.y != 0.f) atomicAdd(&dL_ddepth_plane[gaussian_idx].y, plane_grad.y);
+		if (plane_grad.z != 0.f) atomicAdd(&dL_ddepth_plane[gaussian_idx].z, plane_grad.z);
+		if (plane_grad.w != 0.f) atomicAdd(&dL_ddepth_plane[gaussian_idx].w, plane_grad.w);
 	}
 }
 
@@ -775,7 +792,7 @@ void BACKWARD::preprocess(
 	float* dL_dopacity,
 	glm::vec3* dL_dmean3D,
 	float* dL_dcolor,
-	float* dL_ddepth,
+	const float4* dL_ddepth_plane,
 	float* dL_dcov3D,
 	float* dL_ddc,
 	float* dL_dsh,
@@ -801,7 +818,7 @@ void BACKWARD::preprocess(
 		viewmatrix,
 		dL_dconic,
 		dL_dopacity,
-		dL_ddepth,
+		dL_ddepth_plane,
 		(float3*)dL_dmean3D,
 		dL_dcov3D,
 		use_mip_filter);
@@ -863,7 +880,7 @@ void BACKWARD::render(
 	float4* dL_dconic2D,
 	float* dL_dopacity,
 	float* dL_dcolors,
-    float* dL_ddepth) 
+	float4* dL_ddepth_plane)
 {
 	if (B <= 0) return;
 	const int THREADS = 32;
@@ -899,6 +916,6 @@ void BACKWARD::render(
 		dL_dconic2D,
 		dL_dopacity,
 		dL_dcolors,
-		dL_ddepth
+		dL_ddepth_plane
 		);
 }
