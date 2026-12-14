@@ -21,6 +21,7 @@
 
 #include <vector>
 #include <functional>
+#include <vector_types.h>
 
 namespace CudaRasterizer {
 	class Rasterizer {
@@ -108,7 +109,7 @@ namespace CudaRasterizer {
 			float* dL_dsh,
 			float* dL_dscale,
 			float* dL_drot,
-			float* dL_ddepth,
+			float4* dL_ddepth_plane,  // P zero-initialized adjoints (g_zx, g_zy, max_dz, z_center)
 			const float lambda_erank,
 			bool debug,
 			bool use_mip_filter = false);

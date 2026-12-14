@@ -60,7 +60,7 @@ namespace BACKWARD
 		float4* dL_dconic2D,
 		float* dL_dopacity,
 		float* dL_dcolors,
-	    float* dL_ddepth);
+		float4* dL_ddepth_plane);
 
 	void preprocess(
 		int P, int D, int M,
@@ -88,7 +88,7 @@ namespace BACKWARD
 		float* dL_dopacity,
 		glm::vec3* dL_dmeans,
 		float* dL_dcolor,
-		float* dL_ddepth,
+		const float4* dL_ddepth_plane,
 		float* dL_dcov3D,
 		float* dL_ddc,
 		float* dL_dsh,

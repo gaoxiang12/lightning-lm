@@ -79,7 +79,9 @@ __global__ void duplicateWithKeys(
 	if (__ballot_sync(WARP_MASK, active) == 0) { return; }
 
 	uint32_t off = (idx == 0) ? 0 : offsets[idx - 1];
-	const uint32_t offset_to = offsets[idx];
+	// Inactive lanes in the last warp borrow P - 1 for safe reads. Give them
+	// an empty write range so padding cannot erase the last Gaussian's keys.
+	const uint32_t offset_to = active ? offsets[idx] : off;
 
 	uint2 rect_min, rect_max;
 	getRect(points_xy[idx], radii[idx], rect_min, rect_max, grid);
@@ -559,7 +561,7 @@ void CudaRasterizer::Rasterizer::backward(
 	float* dL_dsh,
 	float* dL_dscale,
 	float* dL_drot,
-	float* dL_ddepth,
+	float4* dL_ddepth_plane,
 	const float lambda_erank,
 	bool debug,
 	bool use_mip_filter) 
@@ -613,7 +615,7 @@ void CudaRasterizer::Rasterizer::backward(
 		(float4*)dL_dconic,
 		dL_dopacity,
 		dL_dcolor,
-	    dL_ddepth), debug)
+		dL_ddepth_plane), debug)
 
 	const float* cov3D_ptr = (cov3D_precomp != nullptr) ? cov3D_precomp : geomState.cov3D;
 	CHECK_CUDA(BACKWARD::preprocess(P, D, M,
@@ -641,7 +643,7 @@ void CudaRasterizer::Rasterizer::backward(
 		dL_dopacity,
 		(glm::vec3*)dL_dmean3D,
 		dL_dcolor,
-		dL_ddepth,
+		dL_ddepth_plane,
 		dL_dcov3D,
 		dL_ddc,
 		dL_dsh,
