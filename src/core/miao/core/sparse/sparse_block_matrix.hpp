@@ -92,7 +92,7 @@ const typename SparseBlockMatrix<MatrixType>::SparseMatrixBlock* SparseBlockMatr
     if (it == block_cols_[c].end()) {
         return nullptr;
     }
-    return it->second_;
+    return it->second;
 }
 
 template <class MatrixType>
