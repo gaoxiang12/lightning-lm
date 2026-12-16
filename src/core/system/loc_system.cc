@@ -24,6 +24,7 @@ bool LocSystem::Init(const std::string &yaml_path) {
     YAML_IO yaml(yaml_path);
 
     std::string map_path = yaml.GetValue<std::string>("system", "map_path");
+    options_.pub_tf_ = options_.pub_tf_ && yaml.GetValue<YAML::Node>("system")["pub_tf"].as<bool>(true);
 
     LOG(INFO) << "online mode, creating ros2 node ... ";
 
