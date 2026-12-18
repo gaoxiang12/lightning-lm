@@ -290,7 +290,7 @@ bool LidarLoc::InitWithFP(CloudPtr input, const SE3& fp_pose) {
     assert(input != nullptr && !input->empty());
 
     // 使用功能点的位置进行定位初始化
-    double fitness_score;
+    double fitness_score = 0.0;
     SE3 pose_esti = fp_pose;
     CloudPtr output_cloud(new PointCloudType);
     // loc_inited_ = YawSearch(pose_esti, fitness_score, input, output_cloud);
@@ -821,7 +821,6 @@ bool LidarLoc::CheckLidarOdomValid(const SE3& current_pose_esti, double& delta_p
 
 bool LidarLoc::Localize(SE3& pose, double& confidence, CloudPtr input, CloudPtr output, bool use_rough_res) {
     Eigen::Matrix4f trans;
-    bool loc_success = false;
     Eigen::Matrix4f guess_pose = pose.matrix().cast<float>();
 
     LOG(INFO) << "loc from: " << pose.translation().transpose();
@@ -850,11 +849,7 @@ bool LidarLoc::Localize(SE3& pose, double& confidence, CloudPtr input, CloudPtr 
         pcl::io::savePCDFile("./data/tgt.pcd", *tgt);
     }
 
-    if (loc_inited_ == false && confidence > options_.min_init_confidence_) {
-        loc_success = true;
-    } else {
-        loc_success = true;
-    }
+    const bool loc_success = loc_inited_ || confidence > options_.min_init_confidence_;
 
     if (options_.enable_icp_adjust_ && loc_inited_) {
         Eigen::Matrix4f adjust_trans;
