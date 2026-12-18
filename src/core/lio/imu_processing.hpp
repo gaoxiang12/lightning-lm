@@ -281,7 +281,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
         return;
     }
 
-    auto it_pcl = pcl_out->points.end() - 1;
+    auto it_pcl = pcl_out->points.rbegin();
     for (auto it_kp = imu_pose_.end() - 1; it_kp != imu_pose_.begin(); it_kp--) {
         auto head = it_kp - 1;
         auto tail = it_kp;
@@ -291,7 +291,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
         acc_imu = (tail->acc);
         angvel_avr = (tail->gyr);
 
-        for (; it_pcl->time / double(1000) > head->offset_time && it_pcl != pcl_out->points.begin(); it_pcl--) {
+        for (; it_pcl != pcl_out->points.rend() && it_pcl->time / double(1000) > head->offset_time; ++it_pcl) {
             dt = it_pcl->time / double(1000) - head->offset_time;
 
             /// dt 有时候存在非法数据
@@ -319,10 +319,6 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
             it_pcl->x = p_compensate(0);
             it_pcl->y = p_compensate(1);
             it_pcl->z = p_compensate(2);
-
-            // if (it_pcl == pcl_out->points.begin()) {
-            //     break;
-            // }
         }
     }
 }
