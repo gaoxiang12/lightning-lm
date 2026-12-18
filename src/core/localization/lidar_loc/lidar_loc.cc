@@ -1,9 +1,9 @@
 #include <algorithm>
 #include <execution>
+#include <fstream>
 
 #include <pcl/common/transforms.h>
 #include <pcl/filters/passthrough.h>
-#include <pcl/io/pcd_io.h>
 #include <pcl/pcl_base.h>
 #include <pcl/registration/ndt.h>
 
@@ -844,11 +844,6 @@ bool LidarLoc::Localize(SE3& pose, double& confidence, CloudPtr input, CloudPtr 
     ndt->align(*output, guess_pose);
     trans = ndt->getFinalTransformation();
     confidence = ndt->getTransformationProbability();
-
-    auto tgt = ndt->getInputTarget();
-    if (!tgt->empty()) {
-        pcl::io::savePCDFile("./data/tgt.pcd", *tgt);
-    }
 
     if (loc_inited_ == false && confidence > options_.min_init_confidence_) {
         loc_success = true;
