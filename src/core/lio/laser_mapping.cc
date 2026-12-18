@@ -349,14 +349,17 @@ bool LaserMapping::Run() {
     }
 
     /// 更新kf_for_imu
-    kf_imu_ = kf_;
-    if (!measures_.imu_.empty()) {
-        double t = measures_.imu_.back()->timestamp;
+    {
+        UL lock(mtx_buffer_);
+        kf_imu_ = kf_;
+        // 去畸变已将状态预测到扫描结束时刻，只重放此后的 IMU。
+        kf_imu_.SetTime(measures_.lidar_end_time_);
         const double acc_scale = p_imu_->GetAccScaleFactor();
-        for (auto &imu : imu_buffer_) {
-            double dt = imu->timestamp - t;
-            kf_imu_.Predict(dt, p_imu_->Q_, imu->angular_velocity, imu->linear_acceleration * acc_scale);
-            t = imu->timestamp;
+        for (const auto &imu : imu_buffer_) {
+            const double dt = imu->timestamp - kf_imu_.GetX().timestamp_;
+            if (dt > 0.0) {
+                kf_imu_.Predict(dt, p_imu_->Q_, imu->angular_velocity, imu->linear_acceleration * acc_scale);
+            }
         }
     }
 
@@ -559,6 +562,7 @@ void LaserMapping::ProcessPointCloud2(CloudPtr cloud) {
 }
 
 bool LaserMapping::SyncPackages() {
+    UL lock(mtx_buffer_);
     if (lidar_buffer_.empty() || imu_buffer_.empty()) {
         LOG(INFO) << "lidar or imu is empty";
         return false;

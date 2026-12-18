@@ -91,6 +91,7 @@ class LaserMapping {
 
     /// 获取IMU状态
     NavState GetIMUState() const {
+        UL lock(mtx_buffer_);
         if (p_imu_->IsIMUInited()) {
             return kf_imu_.GetX();
         } else {
@@ -184,7 +185,7 @@ class LaserMapping {
     /// 点到点相关
     std::vector<char> point_selected_icp_;  // 点到点的selected points
 
-    std::mutex mtx_buffer_;
+    mutable std::mutex mtx_buffer_;
     std::deque<double> time_buffer_;
 
     std::deque<PointCloudType::Ptr> lidar_buffer_;
