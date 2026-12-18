@@ -105,6 +105,7 @@ class PoseSmoother {
 
     void Reset() {
         UL lock(data_mutex_);
+        dr_queue_.clear();
         pose_queue_.clear();
         motion_effective_ = false;
     }

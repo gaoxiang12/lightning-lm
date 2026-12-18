@@ -232,10 +232,15 @@ void Localization::LidarOdomProcCloud(CloudPtr cloud) {
 }
 
 void Localization::LidarLocProcCloud(CloudPtr scan_undist) {
-    lidar_loc_->ProcessCloud(scan_undist);
-
-    auto res = lidar_loc_->GetLocalizationResult();
-    pgo_->ProcessLidarLoc(res);
+    LocalizationResult res;
+    {
+        UL lock(relocalization_mutex_);
+        if (!lidar_loc_->ProcessCloud(scan_undist)) {
+            return;
+        }
+        res = lidar_loc_->GetLocalizationResult();
+        pgo_->ProcessLidarLoc(res);
+    }
 
     if (ui_) {
         // Twi with Til, here pose means Twl, thus Til=I
@@ -340,6 +345,10 @@ void Localization::Finish() {
 
 void Localization::SetExternalPose(const Eigen::Quaterniond& q, const Eigen::Vector3d& t) {
     UL lock(global_mutex_);
+    UL reset_lock(relocalization_mutex_);
+    if (pgo_) {
+        pgo_->Reset();
+    }
     /// 设置外部重定位的pose
     if (lidar_loc_) {
         lidar_loc_->SetInitialPose(SE3(q, t));
