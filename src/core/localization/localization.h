@@ -90,6 +90,7 @@ class Localization {
 
    private:
     /// 模块  ========================================================================================================
+    std::mutex relocalization_mutex_;  // 串行化外部重定位与激光匹配结果入图
     std::mutex global_mutex_;  // 防止处理过程中被重复init
     Options options_;
 

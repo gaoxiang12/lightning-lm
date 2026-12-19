@@ -99,6 +99,7 @@ class PGO {
     float lidar_loc_score_thd_ = 0.5;        // 激光定位分值阈值
     int localization_unusual_thd_ = 10;      // 激光定位失效次数阈值
     int localization_unusual_count_ = 0;     // 定位异常次数
+    double last_lidar_loc_timestamp_ = -1;  // 上次接收的激光定位时间戳
     double last_lidar_loc_time_ = 0.;        // 上次激光定位时间戳
     bool is_parking_ = false;
 };

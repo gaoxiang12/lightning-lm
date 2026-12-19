@@ -168,6 +168,8 @@ struct PGOImpl {
     bool Reset();
 
    private:
+    void SetupOptimizer();
+
     /// 更新系统状态
     void UpdatePoseGraphState();
 
