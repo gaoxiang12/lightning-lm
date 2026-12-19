@@ -13,7 +13,7 @@ void MapChunk::AddPoint(const PointType& pt) {
         cloud_.reset(new PointCloudType);
         cloud_->reserve(50000);
     }
-    cloud_->points.emplace_back(pt);
+    cloud_->push_back(pt);
 }
 
 void MapChunk::LoadCloud() {
