@@ -195,7 +195,9 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     /*** Initialize IMU pose ***/
     auto imu_state = kf_state.GetX();
     imu_pose_.clear();
-    imu_pose_.emplace_back(0.0, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_, imu_state.rot_.matrix());
+    // 初始状态对应上次预测结束时刻，点云时间则相对本帧起点。
+    const double start_offset = imu_state.timestamp_ - pcl_beg_time;
+    imu_pose_.emplace_back(start_offset, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_, imu_state.rot_.matrix());
 
     /*** forward propagation at each imu_ point ***/
     Vec3d angvel_avr, acc_avr, acc_imu, vel_imu, pos_imu;
@@ -263,9 +265,14 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     }
 
     /*** calculated the pos and attitude prediction at the frame-end ***/
-    double note = pcl_end_time > imu_end_time ? 1.0 : -1.0;
-    dt = note * (pcl_end_time - imu_end_time);
-    kf_state.Predict(dt, Q_, gyro, acc);
+    // 补齐末段轨迹，避免将已超前的 IMU 状态再次向前预测。
+    dt = pcl_end_time - imu_end_time;
+    if (dt > 0.0) {
+        kf_state.Predict(dt, Q_, gyro, acc);
+        const auto &end_state = kf_state.GetX();
+        imu_pose_.emplace_back(pcl_end_time - pcl_beg_time, acc_s_last_, angvel_last_, end_state.vel_,
+                               end_state.pos_, end_state.rot_.matrix());
+    }
 
     imu_state = kf_state.GetX();
     last_imu_ = meas.imu_.back();
@@ -291,7 +298,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
         acc_imu = (tail->acc);
         angvel_avr = (tail->gyr);
 
-        for (; it_pcl != pcl_out->points.rend() && it_pcl->time / double(1000) > head->offset_time; ++it_pcl) {
+        for (; it_pcl != pcl_out->points.rend() && it_pcl->time / double(1000) >= head->offset_time; ++it_pcl) {
             dt = it_pcl->time / double(1000) - head->offset_time;
 
             /// dt 有时候存在非法数据
