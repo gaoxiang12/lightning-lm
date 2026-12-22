@@ -497,7 +497,7 @@ void LaserMapping::ProcessPointCloud2(const sensor_msgs::msg::PointCloud2::Share
             }
 
             lidar_buffer_.push_back(cloud);
-            time_buffer_.push_back(timestamp);
+            time_buffer_.push_back({timestamp});
             last_timestamp_lidar_ = timestamp;
         },
         "Preprocess (Standard)");
@@ -536,7 +536,7 @@ void LaserMapping::ProcessPointCloud2(const livox_ros_driver2::msg::CustomMsg::S
             }
 
             lidar_buffer_.push_back(cloud);
-            time_buffer_.push_back(timestamp);
+            time_buffer_.push_back({timestamp, PointCloudPreprocess::LivoxScanDuration(*msg)});
             last_timestamp_lidar_ = timestamp;
         },
         "Preprocess (Standard)");
@@ -555,7 +555,7 @@ void LaserMapping::ProcessPointCloud2(CloudPtr cloud) {
             }
 
             lidar_buffer_.push_back(cloud);
-            time_buffer_.push_back(timestamp);
+            time_buffer_.push_back({timestamp});
             last_timestamp_lidar_ = timestamp;
         },
         "Preprocess (Standard)");
@@ -571,19 +571,23 @@ bool LaserMapping::SyncPackages() {
     /*** push a lidar scan ***/
     if (!lidar_pushed_) {
         measures_.scan_ = lidar_buffer_.front();
-        measures_.lidar_begin_time_ = time_buffer_.front();
+        const auto &timing = time_buffer_.front();
+        measures_.lidar_begin_time_ = timing.begin;
+        double duration = timing.raw_duration;
+        if (duration <= 0.0 && !measures_.scan_->empty()) {
+            duration = measures_.scan_->points.back().time / 1000.0;
+        }
 
         if (measures_.scan_->points.size() <= 1) {
             LOG(WARNING) << "Too few input point cloud!";
             lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
-        } else if (measures_.scan_->points.back().time / double(1000) < 0.5 * lidar_mean_scantime_) {
+        } else if (duration < 0.5 * lidar_mean_scantime_) {
             lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
         } else {
             scan_num_++;
-            lidar_end_time_ = measures_.lidar_begin_time_ + measures_.scan_->points.back().time / double(1000);
+            lidar_end_time_ = measures_.lidar_begin_time_ + duration;
 
-            lidar_mean_scantime_ +=
-                (measures_.scan_->points.back().time / double(1000) - lidar_mean_scantime_) / scan_num_;
+            lidar_mean_scantime_ += (duration - lidar_mean_scantime_) / scan_num_;
 
             if ((lidar_end_time_ - measures_.lidar_begin_time_) > 5 * lo::lidar_time_interval) {
                 /// timestamp 有异常

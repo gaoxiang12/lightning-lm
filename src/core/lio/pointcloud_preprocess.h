@@ -1,6 +1,8 @@
 #ifndef FASTER_LIO_POINTCLOUD_PROCESSING_H
 #define FASTER_LIO_POINTCLOUD_PROCESSING_H
 
+#include <algorithm>
+#include <cstdint>
 #include <pcl_conversions/pcl_conversions.h>
 
 #include <pcl/point_cloud.h>
@@ -27,6 +29,15 @@ class PointCloudPreprocess {
 
     PointCloudPreprocess() = default;
     ~PointCloudPreprocess() = default;
+
+    // 原始采集时长不受抽点、盲区过滤和点序影响，单位为秒。
+    static double LivoxScanDuration(const livox_ros_driver2::msg::CustomMsg &msg) {
+        uint32_t max_ns = 0;
+        for (const auto &point : msg.points) {
+            max_ns = std::max(max_ns, point.offset_time);
+        }
+        return max_ns * 1e-9;
+    }
 
     /// processors
     void Process(const sensor_msgs::msg::PointCloud2 ::SharedPtr &msg, PointCloudType::Ptr &pcl_out);
