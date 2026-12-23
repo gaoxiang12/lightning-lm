@@ -7,6 +7,7 @@
 
 #include <Eigen/Eigenvalues>
 #include <algorithm>
+#include <cmath>
 
 namespace {
 
@@ -19,7 +20,13 @@ void SymmetrizeAndFloorCovariance(CovType& P, double min_cov_diag) {
         if (P(i, i) < min_cov_diag) {
             P(i, i) = min_cov_diag;
         } else if (P(i, i) > 100.0) {
-            P(i, i) = 100.0;
+            if (std::isfinite(P(i, i))) {
+                // Scale both axes (D * P * D) to preserve correlations and positive semidefiniteness.
+                const double scale = std::sqrt(100.0 / P(i, i));
+                P.row(i) *= scale;
+                P.col(i) *= scale;
+            }
+            P(i, i) = 100.0;  // Enforce the exact cap even after rounding.
         }
 
         for (int j = 0; j < P.cols(); ++j) {
