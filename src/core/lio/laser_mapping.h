@@ -186,7 +186,11 @@ class LaserMapping {
     std::vector<char> point_selected_icp_;  // 点到点的selected points
 
     mutable std::mutex mtx_buffer_;
-    std::deque<double> time_buffer_;
+    struct ScanTime {
+        double begin;
+        double raw_duration = 0.0;
+    };
+    std::deque<ScanTime> time_buffer_;
 
     std::deque<PointCloudType::Ptr> lidar_buffer_;
     std::deque<lightning::IMUPtr> imu_buffer_;
