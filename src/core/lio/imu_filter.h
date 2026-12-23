@@ -8,7 +8,12 @@
 #include "common/eigen_types.h"
 #include "common/imu.h"
 
+#include <glog/logging.h>
+
+#include <algorithm>
+#include <cmath>
 #include <deque>
+#include <vector>
 
 namespace lightning {
 
@@ -23,11 +28,12 @@ class IMUFilter {
         bool enable_adaptive = true;   // 启用自适应滤波
     } config_;
 
-    // 数据缓冲区
-    std::deque<IMU> buffer_;
-    std::deque<double> gyro_x_history_;
-    std::deque<double> gyro_y_history_;
-    std::deque<double> gyro_z_history_;
+    struct AxisHistory {
+        std::deque<double> raw;
+        std::deque<double> despiked;
+        std::deque<double> medians;
+    };
+    AxisHistory axes_[3];
 
     // 上一帧滤波后的值
     IMU prev_filtered_;
@@ -55,13 +61,9 @@ class IMUFilter {
     IMU Filter(const IMU &raw_data) {
         IMU filtered = raw_data;
 
-        // 1. 更新缓冲区
-        updateBuffer(raw_data);
-
-        // 2. 多级滤波处理
-        filtered.angular_velocity.x() = processAxis(raw_data.angular_velocity.x(), gyro_x_history_, 0);
-        filtered.angular_velocity.y() = processAxis(raw_data.angular_velocity.y(), gyro_y_history_, 1);
-        filtered.angular_velocity.z() = processAxis(raw_data.angular_velocity.z(), gyro_z_history_, 2);
+        for (int axis = 0; axis < 3; ++axis) {
+            filtered.angular_velocity[axis] = processAxis(raw_data.angular_velocity[axis], axis);
+        }
 
         // 3. 速率限制（防止突变）
         if (prev_filtered_.timestamp > 0) {
@@ -84,50 +86,33 @@ class IMUFilter {
     }
 
    private:
-    // 处理单个轴的数据
-    double processAxis(double raw_value, std::deque<double> &history, int axis_idx) {
-        double filtered = raw_value;
-
-        // 1. 毛刺检测与替换
-        if (history.size() >= config_.median_window_size && sample_count_ > 100) {
-            filtered = detectAndRemoveSpike(raw_value, history, axis_idx);
-        }
-
-        // 2. 中值滤波
-        filtered = medianFilter(filtered, history);
-
-        // 3. 移动平均平滑
-        filtered = movingAverage(filtered, history);
-
-        return filtered;
+    static void append(std::deque<double> &history, double value, size_t limit) {
+        history.push_back(value);
+        while (history.size() > limit) history.pop_front();
     }
 
-    // 更新缓冲区
-    void updateBuffer(const IMU &data) {
-        // 更新各轴历史数据
-        gyro_x_history_.push_back(data.angular_velocity.x());
-        gyro_y_history_.push_back(data.angular_velocity.y());
-        gyro_z_history_.push_back(data.angular_velocity.z());
-
-        // 限制历史数据长度
-        int max_history = std::max({config_.median_window_size, config_.moving_avg_window, 10});
-        while (gyro_x_history_.size() > max_history) {
-            gyro_x_history_.pop_front();
-            gyro_y_history_.pop_front();
-            gyro_z_history_.pop_front();
+    double processAxis(double value, int axis) {
+        auto &history = axes_[axis];
+        // 检测窗口保留原始值，避免持续转动被反复判为毛刺。
+        append(history.raw, value, config_.median_window_size);
+        if (sample_count_ > 100) {
+            value = detectAndRemoveSpike(value, history.raw, axis);
         }
+
+        // 每一级只对上一级的输出做滑窗计算。
+        append(history.despiked, value, config_.median_window_size);
+        const double median = medianFilter(value, history.despiked);
+        append(history.medians, median, config_.moving_avg_window);
+        return movingAverage(median, history.medians);
     }
 
     // 毛刺检测与替换
-    double detectAndRemoveSpike(double value, std::deque<double> &history, int axis_idx) {
+    double detectAndRemoveSpike(double value, const std::deque<double> &history, int axis_idx) {
         if (history.size() < config_.median_window_size) {
             return value;
         }
 
-        // 计算当前窗口的中位数
-        std::vector<double> window(history.end() - config_.median_window_size, history.end());
-        std::nth_element(window.begin(), window.begin() + window.size() / 2, window.end());
-        double median = window[window.size() / 2];
+        const double median = medianFilter(value, history);
 
         // 计算与中位数的偏差
         double diff = std::abs(value - median);
@@ -148,7 +133,7 @@ class IMUFilter {
     }
 
     // 中值滤波
-    double medianFilter(double value, std::deque<double> &history) {
+    double medianFilter(double value, const std::deque<double> &history) {
         if (history.size() < config_.median_window_size) {
             return value;
         }
@@ -160,7 +145,7 @@ class IMUFilter {
     }
 
     // 移动平均
-    double movingAverage(double value, std::deque<double> &history) {
+    double movingAverage(double value, const std::deque<double> &history) {
         if (history.size() < config_.moving_avg_window) {
             return value;
         }
