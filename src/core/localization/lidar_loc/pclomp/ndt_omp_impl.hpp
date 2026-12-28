@@ -853,7 +853,7 @@ double pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeSt
   double g_u = auxilaryFunction_dPsiMT(d_phi_0, d_phi_0, mu);
 
   // Check used to allow More-Thuente step length calculation to be skipped by making step_min == step_max
-  bool interval_converged = (step_max - step_min) > 0, open_interval = true;
+  bool interval_converged = step_max <= step_min, open_interval = true;
 
   double a_t = step_init;
   a_t        = std::min(a_t, step_max);
@@ -890,6 +890,7 @@ double pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeSt
   // Equation 1.1, and curvature condition, Equation 1.2 [More, Thuente 1994]
   while (!interval_converged && step_iterations < max_step_iterations &&
          !(psi_t <= 0 /*Sufficient Decrease*/ && d_phi_t <= -nu * d_phi_0 /*Curvature Condition*/)) {
+    const double previous_trial = a_t;
     // Use auxilary function if interval I is not closed
     if (open_interval) {
       a_t = trialValueSelectionMT(a_l, f_l, g_l, a_u, f_u, g_u, a_t, psi_t, d_psi_t);
@@ -897,8 +898,14 @@ double pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeSt
       a_t = trialValueSelectionMT(a_l, f_l, g_l, a_u, f_u, g_u, a_t, phi_t, d_phi_t);
     }
 
+    // Degenerate interpolation or a saturated bound cannot improve this trial.
+    if (!std::isfinite(a_t)) {
+      a_t = previous_trial;
+      break;
+    }
     a_t = std::min(a_t, step_max);
     a_t = std::max(a_t, step_min);
+    if (a_t == previous_trial) break;
 
     x_t = x + step_dir * a_t;
 
@@ -931,11 +938,11 @@ double pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeSt
       open_interval = false;
 
       // Converts f_l and g_l from psi to phi
-      f_l = f_l + phi_0 - mu * d_phi_0 * a_l;
+      f_l = f_l + phi_0 + mu * d_phi_0 * a_l;
       g_l = g_l + mu * d_phi_0;
 
       // Converts f_u and g_u from psi to phi
-      f_u = f_u + phi_0 - mu * d_phi_0 * a_u;
+      f_u = f_u + phi_0 + mu * d_phi_0 * a_u;
       g_u = g_u + mu * d_phi_0;
     }
 
@@ -950,11 +957,10 @@ double pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeSt
     step_iterations++;
   }
 
-  // If inner loop was run then hessian needs to be calculated.
-  // Hessian is unnessisary for step length determination but gradients are required
-  // so derivative and transform data is stored for the next iteration.
-  // if (step_iterations)
-  //   computeHessian (hessian, trans_cloud, x_t);
+  // Retry evaluations omit the Hessian. Refresh it at the returned pose for
+  // the next Newton iteration, not at the initial trial.
+  if (step_iterations > 0)
+    score = computeDerivatives(score_gradient, hessian, trans_cloud, x_t, true);
 
   return (a_t);
 }
